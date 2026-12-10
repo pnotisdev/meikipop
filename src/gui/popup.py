@@ -5,6 +5,8 @@ import threading
 import time
 import datetime
 import hashlib
+import html as html_lib
+import re
 from collections import OrderedDict
 from typing import List, Optional
 
@@ -37,6 +39,33 @@ def _format_pitch_accent(position: int) -> str:
     if 0 <= position < len(_CIRCLED_DIGITS):
         return _CIRCLED_DIGITS[position]
     return f"({position})"
+
+
+def _blend_hex(fg_hex: str, bg_hex: str, fg_weight: float) -> str:
+    """Blends foreground and background hex colors into a theme-adaptive muted tone."""
+    fg = QColor(fg_hex)
+    bg = QColor(bg_hex)
+    if not fg.isValid() or not bg.isValid():
+        return fg_hex
+    w = max(0.0, min(1.0, fg_weight))
+    r = round(fg.red() * w + bg.red() * (1.0 - w))
+    g = round(fg.green() * w + bg.green() * (1.0 - w))
+    b = round(fg.blue() * w + bg.blue() * (1.0 - w))
+    return f"#{r:02x}{g:02x}{b:02x}"
+
+
+def _extract_frequency_parts(frequency_tags) -> tuple[str, list[str]]:
+    """Splits primary numeric 'Freq: N' label from auxiliary frequency tags."""
+    primary_freq = ""
+    extra_tags = []
+    for tag in sorted(list(frequency_tags or [])):
+        if tag.startswith("Freq:") and not primary_freq:
+            val = tag[5:].strip()
+            if val:
+                primary_freq = f"freq {val}"
+        else:
+            extra_tags.append(tag)
+    return primary_freq, extra_tags
 
 
 class Popup(QWidget):
@@ -80,6 +109,8 @@ class Popup(QWidget):
         self.is_calibrated = False
         self.header_chars_per_line = 50
         self.def_chars_per_line = 50
+        self._last_content_height = 0
+        self._last_popup_width = 0
 
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint |
@@ -97,7 +128,8 @@ class Popup(QWidget):
         main_layout.addWidget(self.frame)
 
         self.content_layout = QVBoxLayout(self.frame)
-        self.content_layout.setContentsMargins(10, 10, 10, 10)
+        self.content_layout.setContentsMargins(14, 11, 14, 12)
+        self.content_layout.setSpacing(6)
 
         self.display_label = QLabel()
         self.display_label.setWordWrap(True)
@@ -108,14 +140,14 @@ class Popup(QWidget):
         self.status_label = QLabel()
         self.status_label.setWordWrap(True)
         self.status_label.setTextFormat(Qt.TextFormat.PlainText)
-        self.status_label.setStyleSheet("color: #f0c674; font-size: 12px;")
+        self.status_label.setStyleSheet("color: #D9B26F; font-size: 11px;")
         self.status_label.hide()
         self.content_layout.addWidget(self.status_label)
 
         self.presence_label = QLabel()
         self.presence_label.setWordWrap(True)
         self.presence_label.setTextFormat(Qt.TextFormat.PlainText)
-        self.presence_label.setStyleSheet("color: #8aa2b8; font-size: 12px;")
+        self.presence_label.setStyleSheet("color: #7E889B; font-size: 11px;")
         self.presence_label.hide()
         self.content_layout.addWidget(self.presence_label)
 
@@ -196,26 +228,30 @@ class Popup(QWidget):
     def _show_status_message(self, message: str, duration_ms: int = 2000):
         self.status_label.setText(message)
         self.status_label.show()
+        self._refresh_popup_size()
 
         def clear_message():
             self.status_label.clear()
             self.status_label.hide()
+            self._refresh_popup_size()
 
         if duration_ms > 0:
             QTimer.singleShot(duration_ms, clear_message)
 
-    def _set_presence_label(self, text: str = "", color: str = "#8aa2b8", visible: bool = True):
+    def _set_presence_label(self, text: str = "", color: str = "#7E889B", visible: bool = True):
         if not visible:
             if not self._presence_visible:
                 return
             self.presence_label.clear()
             self.presence_label.hide()
             self._presence_visible = False
+            self._refresh_popup_size()
             return
-        self.presence_label.setStyleSheet(f"color: {color}; font-size: 12px;")
+        self.presence_label.setStyleSheet(f"color: {color}; font-size: 11px;")
         self.presence_label.setText(text)
         self.presence_label.show()
         self._presence_visible = True
+        self._refresh_popup_size()
 
     def _get_anki_client(self):
         from src.utils.anki import AnkiConnect
@@ -321,9 +357,9 @@ class Popup(QWidget):
                 if dedup_key != self._last_presence_key:
                     return  # stale
                 if is_present:
-                    self._set_presence_label(text="Anki: already added", color="#7ed87e", visible=True)
+                    self._set_presence_label(text="Anki · already in deck", color="#7EC699", visible=True)
                 else:
-                    self._set_presence_label(text="Anki: new", color="#8aa2b8", visible=True)
+                    self._set_presence_label(text="Anki · new", color="#7E889B", visible=True)
 
             QTimer.singleShot(0, update_label)
         except Exception as e:
@@ -982,10 +1018,24 @@ ruby:hover rt {
         text = self._latest_context.get("context_text", "")
         QApplication.clipboard().setText(text)
 
+    def _build_theme_palette(self) -> dict:
+        c_bg = config.color_background
+        c_fg = config.color_foreground
+        return {
+            "bg": c_bg,
+            "fg": c_fg,
+            "word": config.color_highlight_word,
+            "read": config.color_highlight_reading,
+            "muted": _blend_hex(c_fg, c_bg, 0.64),
+            "subtle": _blend_hex(c_fg, c_bg, 0.42),
+            "divider": _blend_hex(c_fg, c_bg, 0.16),
+        }
+
     def _apply_frame_stylesheet(self):
         bg_color = QColor(config.color_background)
         r, g, b = bg_color.red(), bg_color.green(), bg_color.blue()
         a = config.background_opacity
+        font_rule = f'font-family: "{config.font_family}";' if config.font_family else ""
         self.frame.setStyleSheet(f"""
             QFrame {{
                 background-color: rgba({r}, {g}, {b}, {a});
@@ -996,13 +1046,14 @@ ruby:hover rt {
             QLabel {{
                 background-color: transparent;
                 border: none;
-                font-family: "{config.font_family}";
-            }}
-            hr {{
-                border: none;
-                height: 1px;
+                {font_rule}
             }}
         """)
+        palette = self._build_theme_palette()
+        if hasattr(self, 'status_label'):
+            self.status_label.setStyleSheet("color: #D9B26F; font-size: 11px;")
+        if hasattr(self, 'presence_label'):
+            self.presence_label.setStyleSheet(f"color: {palette['muted']}; font-size: 11px;")
 
     def _calibrate_empirically(self):
         logger.debug("--- Calibrating Font Metrics Empirically (One-Time) ---")
@@ -1018,7 +1069,7 @@ ruby:hover rt {
         logger.debug(f"[FONT DEBUG]   -> Is it bold? {font_info.bold()}")
 
         margins = self.content_layout.contentsMargins()
-        border_width = 1
+        border_width = getattr(config, 'border_width', 1)
         horizontal_padding = margins.left() + margins.right() + (border_width * 2)
 
         screen = QApplication.primaryScreen()
@@ -1130,9 +1181,9 @@ ruby:hover rt {
                 if cached and (time.monotonic() - cached[0]) < 120.0:
                     self._anki_presence_cache.move_to_end(cache_key)
                     if cached[1]:
-                        self._set_presence_label(text="Anki: already added", color="#7ed87e", visible=True)
+                        self._set_presence_label(text="Anki · already in deck", color="#7EC699", visible=True)
                     else:
-                        self._set_presence_label(text="Anki: new", color="#8aa2b8", visible=True)
+                        self._set_presence_label(text="Anki · new", color="#7E889B", visible=True)
                 else:
                     self._pending_presence_key = presence_key
                     self._presence_debounce_timer.start(120)
@@ -1155,215 +1206,239 @@ ruby:hover rt {
                 self._last_moved_pos = mouse_pos
                 self.move_to(mouse_pos.x(), mouse_pos.y())
 
-    def _generate_entry_html(self, entry: DictionaryEntry, index: int) -> tuple[str, float]:
-        # Colors
-        c_word = config.color_highlight_word
-        c_read = config.color_highlight_reading
-        c_fg = config.color_foreground
-        
-        # Font sizes
+    def _generate_entry_html(self, entry: DictionaryEntry, index: int, palette: Optional[dict] = None) -> tuple[str, float]:
+        palette = palette or self._build_theme_palette()
+        c_word = palette["word"]
+        c_read = palette["read"]
+        c_fg = palette["fg"]
+        c_muted = palette["muted"]
+        c_subtle = palette["subtle"]
+
         fs_head = config.font_size_header
         fs_def = config.font_size_definitions
-        
-        # --- Header ---
-        header_html = f'<div style="margin-bottom: 2px;">'
-        
-        if entry.matched_text and entry.matched_text != entry.written_form:
-             header_html += f'<div style="font-size:{fs_head+4}px; font-weight:bold; color:{c_word}; margin-bottom:2px;">{entry.matched_text}</div>'
-             header_html += f'<span style="font-size:{fs_head-2}px; font-weight:bold; color:{c_fg};">{entry.written_form}</span>'
-        else:
-             header_html += f'<span style="font-size:{fs_head}px; font-weight:bold; color:{c_word};">{entry.written_form}</span>'
 
-        if entry.reading:
-            header_html += f'&nbsp;&nbsp;<span style="font-size:{fs_head}px; color:{c_read};">[{entry.reading}]</span>'
+        safe_written = html_lib.escape(entry.written_form or "")
+        safe_reading = html_lib.escape(entry.reading or "")
+        safe_matched = html_lib.escape(entry.matched_text or "")
 
-        if config.show_pitch_accent and entry.pitch_accents:
-            pitch_str = "".join(_format_pitch_accent(p) for p in entry.pitch_accents)
-            header_html += f'&nbsp;<span style="font-size:{fs_head-2}px; color:{c_fg}; opacity:0.85;">{pitch_str}</span>'
+        freq_label, extra_freq_tags = (
+            _extract_frequency_parts(entry.frequency_tags)
+            if config.show_frequency else ("", [])
+        )
+        pitch_str = (
+            "".join(_format_pitch_accent(p) for p in entry.pitch_accents)
+            if config.show_pitch_accent and entry.pitch_accents else ""
+        )
 
-        header_html += "</div>"
-        
-        # --- Tags (Frequency, POS, Misc, Deconjugation) ---
-        tags_html = ""
-        all_tags = []
-        
-        # Helper for badges
-        def make_badge(text, bg_alpha=0.15, color=c_fg):
-            # Note: QLabel CSS support for padding/border-radius on spans is limited.
-            # We use a small font and brackets/colors to simulate badges if CSS fails,
-            # but let's try inline styles that might work or fallback to simple text.
-            return f'<span style="color:{color}; font-size:{fs_def-2}px;">[{text}]</span>'
+        # --- Secondary entries: condensed, single-column scan lines ---
+        if index > 0:
+            sec_fs = max(11, fs_def - 1)
+            sec_meta_fs = max(10, fs_def - 2)
+            head_parts = [f'<span style="font-weight:600; color:{c_fg};">{safe_written}</span>']
+            if safe_reading:
+                head_parts.append(f'<span style="color:{c_read};">{safe_reading}</span>')
+            if pitch_str:
+                head_parts.append(f'<span style="color:{c_subtle}; font-size:{sec_meta_fs}px;">{pitch_str}</span>')
+            if freq_label:
+                head_parts.append(f'<span style="color:{c_subtle}; font-size:{sec_meta_fs}px;">· {html_lib.escape(freq_label)}</span>')
 
-        if config.show_frequency and entry.frequency_tags:
-            for tag in sorted(list(entry.frequency_tags)):
-                all_tags.append(make_badge(tag, color=c_word))
+            sense_snippets = []
+            for sense in entry.senses[:3]:
+                gloss_list = sense.get('glosses', [])
+                if not gloss_list:
+                    continue
+                joined = "; ".join(gloss_list)
+                # Flatten block/line breaks in structured HTML glosses so secondary rows stay compact
+                if "<" in joined:
+                    joined = re.sub(r'<[^>]+>', ' ', joined)
+                    joined = re.sub(r'\s+', ' ', joined).strip()
+                sense_snippets.append(joined)
+
+            gloss_summary = " · ".join(sense_snippets)
+            if len(gloss_summary) > 130:
+                gloss_summary = gloss_summary[:127].rstrip() + "…"
+
+            line_html = (
+                f'<div style="font-size:{sec_fs}px; line-height:1.35; margin: 1px 0;">'
+                f'{"&nbsp;".join(head_parts)}'
+                f'<span style="color:{c_subtle};">&nbsp;—&nbsp;</span>'
+                f'<span style="color:{c_muted};">{gloss_summary}</span>'
+                f'</div>'
+            )
+            plain_len = len(entry.written_form or "") + len(entry.reading or "") + len(gloss_summary) + 6
+            return line_html, plain_len / max(1, self.def_chars_per_line)
+
+        # --- Primary entry: clear typographic hierarchy ---
+        read_fs = max(11, fs_head - 2)
+        meta_fs = max(10, fs_def - 2)
+
+        left_header = f'<span style="font-size:{fs_head}px; font-weight:600; color:{c_word};">{safe_written}</span>'
+        if safe_reading:
+            left_header += f'&nbsp;&nbsp;<span style="font-size:{read_fs}px; color:{c_read};">{safe_reading}</span>'
+        if pitch_str:
+            left_header += f'&nbsp;&nbsp;<span style="font-size:{max(10, fs_head - 3)}px; color:{c_muted};">{pitch_str}</span>'
+
+        right_header = ""
+        if freq_label:
+            right_header = f'<td align="right" valign="baseline" style="font-size:{meta_fs}px; color:{c_muted}; white-space:nowrap;">{html_lib.escape(freq_label)}</td>'
+
+        header_html = (
+            f'<table width="100%" cellpadding="0" cellspacing="0" style="margin-bottom: 2px;">'
+            f'<tr><td valign="baseline">{left_header}</td>{right_header}</tr>'
+            f'</table>'
+        )
+
+        # Quiet metadata sub-line (inflected surface, deconjugation, tags, extra frequency labels)
+        meta_parts = []
+        if safe_matched and entry.matched_text != entry.written_form:
+            meta_parts.append(f'<span style="color:{c_muted};">{safe_matched} → {safe_written}</span>')
+
+        if entry.deconjugation_process and config.show_deconjugation:
+            filtered_process = [p for p in entry.deconjugation_process if p and not (p.startswith('(') and p.endswith(')'))]
+            if filtered_process:
+                deconj_str = ", ".join(filtered_process)
+            else:
+                deconj_str = " ← ".join(p for p in entry.deconjugation_process if p)
+            if deconj_str:
+                meta_parts.append(html_lib.escape(deconj_str))
 
         if config.show_tags and entry.tags:
-            for tag in sorted(list(entry.tags)):
-                all_tags.append(make_badge(tag, color=c_fg))
-                
-        if entry.deconjugation_process and config.show_deconjugation:
-             filtered_process = [p for p in entry.deconjugation_process if p and not (p.startswith('(') and p.endswith(')'))]
-             if filtered_process:
-                 deconj_str = ", ".join(filtered_process)
-                 all_tags.append(f'<span style="color:{c_fg}; font-size:{fs_def-2}px; opacity:0.7;">({deconj_str})</span>')
-             elif entry.deconjugation_process:
-                 deconj_str = " ← ".join(p for p in entry.deconjugation_process if p)
-                 all_tags.append(f'<span style="color:{c_fg}; font-size:{fs_def-2}px; opacity:0.7;">({deconj_str})</span>')
+            meta_parts.extend(html_lib.escape(tag) for tag in sorted(list(entry.tags)))
 
-        if all_tags:
-            tags_html = f'<div style="margin-bottom: 4px;">{" ".join(all_tags)}</div>'
+        if extra_freq_tags:
+            meta_parts.extend(html_lib.escape(tag) for tag in extra_freq_tags)
+
+        tags_html = ""
+        if meta_parts:
+            tags_html = (
+                f'<div style="margin-bottom: 5px; font-size:{meta_fs}px; color:{c_subtle};">'
+                f'{" &nbsp;·&nbsp; ".join(meta_parts)}'
+                f'</div>'
+            )
 
         # --- Definitions ---
-        defs_html = f'<div style="font-size:{fs_def}px;">'
-        
+        defs_html = f'<div style="font-size:{fs_def}px; color:{c_fg}; line-height:1.38;">'
         def_text_parts_calc = []
-        
+        multi_sense = len(entry.senses) > 1
+
         if config.compact_mode:
-             def_parts = []
-             for idx, sense in enumerate(entry.senses):
-                 glosses = "; ".join(sense.get('glosses', []))
-                 pos_str = ""
-                 if config.show_pos and sense.get('pos'):
-                     pos_str = f"<i>({', '.join(sense['pos'])})</i> "
-                 
-                 entry_str = f"<b>{idx+1}.</b> {pos_str}{glosses}"
-                 def_parts.append(entry_str)
-                 def_text_parts_calc.append(entry_str)
-                 
-             defs_html += " <span style='color:#666;'>|</span> ".join(def_parts)
+            def_parts = []
+            for idx, sense in enumerate(entry.senses):
+                glosses = "; ".join(sense.get('glosses', []))
+                pos_str = ""
+                if config.show_pos and sense.get('pos'):
+                    pos_str = f'<span style="color:{c_muted}; font-size:{meta_fs}px;">({html_lib.escape(", ".join(sense["pos"]))})</span> '
+                num_str = f'<span style="color:{c_subtle};">{idx + 1}.</span> ' if multi_sense else ""
+                entry_str = f'{num_str}{pos_str}{glosses}'
+                def_parts.append(entry_str)
+                def_text_parts_calc.append(entry_str)
+            defs_html += f' <span style="color:{c_subtle};">·</span> '.join(def_parts)
         else:
-             # List style for non-compact
-             for idx, sense in enumerate(entry.senses):
-                 glosses = "; ".join(sense.get('glosses', []))
-                 pos_str = ""
-                 if config.show_pos and sense.get('pos'):
-                     pos_str = f"<span style='color:{c_fg}; opacity:0.7; font-style:italic;'>({', '.join(sense['pos'])})</span> "
-                 
-                 entry_str = f'<div style="margin-bottom: 2px;"><b>{idx+1}.</b> {pos_str}{glosses}</div>'
-                 defs_html += entry_str
-                 def_text_parts_calc.append(glosses) # just glosses for width calc
-        
+            for idx, sense in enumerate(entry.senses):
+                glosses = "; ".join(sense.get('glosses', []))
+                pos_str = ""
+                if config.show_pos and sense.get('pos'):
+                    pos_str = f'<span style="color:{c_muted}; font-size:{meta_fs}px;">({html_lib.escape(", ".join(sense["pos"]))})</span> '
+                num_str = f'<span style="color:{c_subtle};">{idx + 1}.</span> ' if multi_sense else ""
+                entry_str = f'<div style="margin-top: 2px; margin-bottom: 3px;">{num_str}{pos_str}{glosses}</div>'
+                defs_html += entry_str
+                def_text_parts_calc.append(glosses)
+
         defs_html += "</div>"
-        
         full_html = f"{header_html}{tags_html}{defs_html}"
 
-        # --- Ratio Calculation for Width ---
-        # Estimate width requirements
-        header_len = len(entry.written_form) + (len(entry.reading) if entry.reading else 0) + 4
-        header_ratio = header_len / self.header_chars_per_line
-        
-        max_ratio = header_ratio
-        
-        # Check definitions width
+        header_len = len(entry.written_form or "") + len(entry.reading or "") + (len(freq_label) + 4 if freq_label else 4)
+        max_ratio = header_len / max(1, self.header_chars_per_line)
+
         for text in def_text_parts_calc:
-            # Strip html tags for calc (rough approximation)
-            clean_text = text
-            if "<" in text:
-                import re
-                clean_text = re.sub(r'<[^>]+>', '', text)
-            
-            def_ratio = len(clean_text) / self.def_chars_per_line
-            max_ratio = max(max_ratio, def_ratio)
+            clean_text = re.sub(r'<[^>]+>', '', text) if "<" in text else text
+            max_ratio = max(max_ratio, len(clean_text) / max(1, self.def_chars_per_line))
 
         return full_html, max_ratio
+
+    def _build_action_bar_html(self, palette: dict, match_count: int) -> str:
+        c_muted = palette["muted"]
+        c_subtle = palette["subtle"]
+        c_divider = palette["divider"]
+        actions = [
+            ("audio", "Audio", "P"),
+            ("anki", "Anki", "A"),
+            ("copy", "Copy", "C"),
+            ("jisho", "Jisho", "J"),
+            ("deepl", "DeepL", "D"),
+        ]
+        links_html = "&nbsp;&nbsp;&nbsp;".join(
+            f'<a href="{href}" style="color:{c_muted}; text-decoration:none;">{label} '
+            f'<span style="color:{c_subtle};">Alt+{key}</span></a>'
+            for href, label, key in actions
+        )
+        right_cell = ""
+        if match_count > 1:
+            right_cell = f'<td align="right" style="color:{c_subtle}; white-space:nowrap;">{match_count} matches</td>'
+
+        return (
+            f'<table width="100%" cellpadding="0" cellspacing="0" style="font-size: 10px;">'
+            f'<tr><td>{links_html}</td>{right_cell}</tr>'
+            f'</table>'
+            f'<hr size="1" style="background-color:{c_divider}; border:none; margin-top: 5px; margin-bottom: 7px;" />'
+        )
 
     def _update_popup_content(self, entries: Optional[List[DictionaryEntry]]):
         if not self.is_calibrated or not entries:
             return
 
         entries_to_show = entries[:min(len(entries), MAX_DICT_ENTRIES)]
-        use_two_columns = len(entries_to_show) >= 4
+        palette = self._build_theme_palette()
+        c_divider = palette["divider"]
 
-        full_html = ""
+        divider_html = f'<hr size="1" style="background-color:{c_divider}; border:none; margin-top: 7px; margin-bottom: 6px;" />'
+
+        all_html_parts = []
+        if getattr(config, 'show_action_bar', True):
+            all_html_parts.append(self._build_action_bar_html(palette, len(entries_to_show)))
+
         max_ratio = 0.0
+        for i, entry in enumerate(entries_to_show):
+            html, ratio = self._generate_entry_html(entry, i, palette=palette)
+            if i > 0:
+                all_html_parts.append(divider_html)
+            all_html_parts.append(html)
+            max_ratio = max(max_ratio, ratio)
 
-        if use_two_columns:
-            mid = (len(entries_to_show) + 1) // 2
-            left_entries = entries_to_show[:mid]
-            right_entries = entries_to_show[mid:]
+        full_html = "".join(all_html_parts)
+        min_width = 360 if getattr(config, 'show_action_bar', True) else 280
+        optimal_content_width = max(self.max_content_width * min(1.0, max_ratio), min_width)
 
-            left_html_parts = []
-            max_ratio_left = 0.0
-            for i, entry in enumerate(left_entries):
-                html, ratio = self._generate_entry_html(entry, i)
-                if i > 0: left_html_parts.append('<hr style="margin-top: 4px; margin-bottom: 4px; border: 0; border-top: 1px solid #555;">')
-                left_html_parts.append(html)
-                max_ratio_left = max(max_ratio_left, ratio)
-
-            right_html_parts = []
-            max_ratio_right = 0.0
-            for i, entry in enumerate(right_entries):
-                html, ratio = self._generate_entry_html(entry, i)
-                if i > 0: right_html_parts.append('<hr style="margin-top: 4px; margin-bottom: 4px; border: 0; border-top: 1px solid #555;">')
-                right_html_parts.append(html)
-                max_ratio_right = max(max_ratio_right, ratio)
-
-            full_html = f"""
-            <table width="100%" cellpadding="5" cellspacing="0">
-            <tr>
-            <td width="50%" valign="top">{''.join(left_html_parts)}</td>
-            <td width="50%" valign="top" style="border-left: 1px solid {config.border_color}; padding-left: 10px;">{''.join(right_html_parts)}</td>
-            </tr>
-            </table>
-            """
-            max_ratio = max(max_ratio_left, max_ratio_right)
-            
-            # For 2 columns, we allow wider content.
-            optimal_col_width = self.max_content_width * min(1.0, max_ratio)
-            optimal_content_width = (optimal_col_width * 2) + 40 
-            
-        else:
-            all_html_parts = []
-            for i, entry in enumerate(entries_to_show):
-                html, ratio = self._generate_entry_html(entry, i)
-                if i > 0: all_html_parts.append('<hr style="margin-top: 4px; margin-bottom: 4px; border: 0; border-top: 1px solid #555;">')
-                all_html_parts.append(html)
-                max_ratio = max(max_ratio, ratio)
-            
-            full_html = "".join(all_html_parts)
-            optimal_content_width = self.max_content_width * min(1.0, max_ratio)
-
-        optimal_content_width = max(optimal_content_width, 320) # Min width to fit shortcuts
-
-        # Add buttons (Icons + Shortcuts Legend)
-        # Since the popup moves with the mouse, these are visual indicators of the available hotkeys.
-        buttons_html = (
-            '<div style="margin-top: 8px; padding-top: 4px; border-top: 1px solid #444; font-size: 11px; color: #888;">'
-            '<table width="100%"><tr>'
-            '<td align="center"><span style="color:#88D8FF;">🔊</span> Alt+P</td>'
-            '<td align="center"><span style="color:#88D8FF;">➕</span> Alt+A</td>'
-            '<td align="center"><span style="color:#88D8FF;">📋</span> Alt+C</td>'
-            '<td align="center"><span style="color:#88D8FF;">📖</span> Alt+J</td>'
-            '<td align="center"><span style="color:#88D8FF;">🌐</span> Alt+D</td>'
-            '</tr></table>'
-            '</div>'
-        )
-        full_html += buttons_html
-
-        # Use display_label for sizing
         self.display_label.setText(full_html)
-        
-        # Recalculate height
         final_height = self.display_label.heightForWidth(int(optimal_content_width))
 
         margins = self.content_layout.contentsMargins()
-        border_width = 1
+        border_width = getattr(config, 'border_width', 1)
         horizontal_padding = margins.left() + margins.right() + (border_width * 2)
+
+        max_width_setting = getattr(config, 'max_popup_width', 500)
+        self._last_content_height = final_height
+        self._last_popup_width = min(int(optimal_content_width) + horizontal_padding, max_width_setting)
+
+        self._refresh_popup_size()
+        self._last_moved_pos = None
+
+    def _refresh_popup_size(self):
+        if not self._last_popup_width:
+            return
+        margins = self.content_layout.contentsMargins()
+        border_width = getattr(config, 'border_width', 1)
         vertical_padding = margins.top() + margins.bottom() + (border_width * 2)
 
-        extra_labels_height = self.status_label.sizeHint().height() + self.presence_label.sizeHint().height() + 8
-        
-        # Enforce max height
+        extra_labels_height = 0
+        if self.status_label.isVisible():
+            extra_labels_height += self.status_label.sizeHint().height() + self.content_layout.spacing()
+        if self.presence_label.isVisible():
+            extra_labels_height += self.presence_label.sizeHint().height() + self.content_layout.spacing()
+
         max_height_setting = getattr(config, 'max_popup_height', 400)
-        final_height_val = min(final_height + vertical_padding + extra_labels_height, max_height_setting)
-        
-        # Clamp width to max_popup_width strictly
-        final_width = min(int(optimal_content_width) + horizontal_padding, getattr(config, 'max_popup_width', 500))
-        
-        final_size = QSize(final_width, int(final_height_val))
-        self.setFixedSize(final_size)
-        self._last_moved_pos = None
+        final_height_val = min(self._last_content_height + vertical_padding + extra_labels_height, max_height_setting)
+        self.setFixedSize(QSize(self._last_popup_width, int(final_height_val)))
 
     def move_to(self, x, y):
         cursor_point = QPoint(x, y)

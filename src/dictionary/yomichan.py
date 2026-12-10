@@ -212,26 +212,26 @@ class YomichanConverter:
                     style.append("border-radius: 3px")
                 
                 if sc_content == 'part-of-speech-info':
-                    style.append("background-color: #565656")
-                    style.append("color: white")
+                    style.append("background-color: #3A3F4B")
+                    style.append("color: #DCE1EB")
                 elif sc_content == 'misc-info':
-                    style.append("background-color: brown")
-                    style.append("color: white")
+                    style.append("background-color: #5C4448")
+                    style.append("color: #EDE0E2")
                 elif sc_content == 'field-info':
-                    style.append("background-color: purple")
-                    style.append("color: white")
+                    style.append("background-color: #4A4460")
+                    style.append("color: #E4E0F0")
                 elif sc_content == 'dialect-info':
-                    style.append("background-color: green")
-                    style.append("color: white")
+                    style.append("background-color: #3D564C")
+                    style.append("color: #DCECE4")
                 elif sc_content == 'lang-source-wasei':
-                    style.append("background-color: orange")
-                    style.append("color: black")
+                    style.append("background-color: #63533C")
+                    style.append("color: #F0E7D8")
                 elif sc_content == 'example-keyword':
-                     style.append("color: #00FF00")
+                     style.append("color: #8FB3D9")
                 elif sc_content == 'reference-label':
                     style.append("font-size: 0.8em")
                     style.append("margin-right: 0.5rem")
-                    style.append("color: #888") 
+                    style.append("color: #8A93A6")
 
                 style_str = "; ".join(style)
                 if style_str:
@@ -255,23 +255,23 @@ class YomichanConverter:
                 if sc_content == 'example-sentence':
                     style.append("margin-top: 0.5em")
                     style.append("margin-bottom: 0.5em")
-                    style.append("padding-left: 0.5em")
-                    style.append("border-left: 3px solid gray")
+                    style.append("padding-left: 0.6em")
+                    style.append("border-left: 2px solid #4A5162")
                 elif sc_content == 'info-gloss':
-                    style.append("border-color: green")
-                    style.append("background-color: rgba(0, 128, 0, 0.1)")
+                    style.append("border-color: #4A6E5C")
+                    style.append("background-color: rgba(74, 110, 92, 0.14)")
                 elif sc_content == 'sense-note':
-                    style.append("border-color: goldenrod")
-                    style.append("background-color: rgba(218, 165, 32, 0.1)")
+                    style.append("border-color: #8A764A")
+                    style.append("background-color: rgba(138, 118, 74, 0.14)")
                 elif sc_content == 'lang-source':
-                    style.append("border-color: purple")
-                    style.append("background-color: rgba(128, 0, 128, 0.1)")
+                    style.append("border-color: #6B5B82")
+                    style.append("background-color: rgba(107, 91, 130, 0.14)")
                 elif sc_content == 'xref':
-                    style.append("border-color: #1A73E8")
-                    style.append("background-color: rgba(26, 115, 232, 0.1)")
+                    style.append("border-color: #5A7BA6")
+                    style.append("background-color: rgba(90, 123, 166, 0.14)")
                 elif sc_content == 'antonym':
-                    style.append("border-color: brown")
-                    style.append("background-color: rgba(165, 42, 42, 0.1)")
+                    style.append("border-color: #7D5256")
+                    style.append("background-color: rgba(125, 82, 86, 0.14)")
                 
                 style_str = "; ".join(style)
                 if style_str:

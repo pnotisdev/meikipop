@@ -69,24 +69,25 @@ class Config:
                 'use_mida_detection': 'true'
             },
             'Theme': {
-                'theme_name': 'Nazeka',
+                'theme_name': 'Slate Minimal',
                 'font_family': '',
                 'font_size_definitions': '14',
                 'font_size_header': '18',
-                'compact_mode': 'true',
+                'compact_mode': 'false',
+                'show_action_bar': 'true',
                 'show_deconjugation': 'false',
                 'show_pos': 'false',
                 'show_tags': 'false',
                 'show_frequency': 'false',
                 'show_pitch_accent': 'false',
-                'color_background': '#2E2E2E',
-                'color_foreground': '#F0F0F0',
-                'color_highlight_word': '#88D8FF',
-                'color_highlight_reading': '#90EE90',
-                'background_opacity': '245',
+                'color_background': '#181A20',
+                'color_foreground': '#E6E9EF',
+                'color_highlight_word': '#F5F7FA',
+                'color_highlight_reading': '#8FB3D9',
+                'background_opacity': '242',
                 'popup_position_mode': 'flip_vertically',
-                'border_color': '#555555',
-                'border_radius': '8',
+                'border_color': '#2A2E39',
+                'border_radius': '10',
                 'border_width': '1'
             },
             'Anki': {
@@ -175,6 +176,7 @@ class Config:
         self.font_size_definitions = config.getint('Theme', 'font_size_definitions')
         self.font_size_header = config.getint('Theme', 'font_size_header')
         self.compact_mode = config.getboolean('Theme', 'compact_mode')
+        self.show_action_bar = config.getboolean('Theme', 'show_action_bar', fallback=True)
         self.show_deconjugation = config.getboolean('Theme', 'show_deconjugation')
         self.show_pos = config.getboolean('Theme', 'show_pos')
         self.show_tags = config.getboolean('Theme', 'show_tags')
@@ -269,6 +271,7 @@ class Config:
             'font_size_definitions': str(self.font_size_definitions),
             'font_size_header': str(self.font_size_header),
             'compact_mode': str(self.compact_mode).lower(),
+            'show_action_bar': str(self.show_action_bar).lower(),
             'show_deconjugation': str(self.show_deconjugation).lower(),
             'show_pos': str(self.show_pos).lower(),
             'show_tags': str(self.show_tags).lower(),

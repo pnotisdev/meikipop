@@ -1,11 +1,12 @@
 # src/gui/settings_dialog.py
 import os
+import sys
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QColor, QIcon
 from PyQt6.QtWidgets import (QWidget, QDialog, QFormLayout, QComboBox,
                              QSpinBox, QCheckBox, QPushButton, QColorDialog, QVBoxLayout, QHBoxLayout,
                              QGroupBox, QDialogButtonBox, QLabel, QSlider, QLineEdit, QDoubleSpinBox,
-                             QApplication, QTabWidget)
+                             QApplication, QTabWidget, QScrollArea, QFrame)
 
 from src.config.config import config, APP_NAME, IS_WINDOWS
 from src.gui.input import InputLoop
@@ -14,6 +15,18 @@ from src.ocr.ocr import OcrProcessor
 from src.ocr.providers.ort_utils import ORT_PROVIDER_CHOICES
 
 THEMES = {
+    "Slate Minimal": {
+        "color_background": "#181A20", "color_foreground": "#E6E9EF",
+        "color_highlight_word": "#F5F7FA", "color_highlight_reading": "#8FB3D9",
+        "background_opacity": 242,
+        "border_color": "#2A2E39", "border_radius": 10, "border_width": 1
+    },
+    "Paper Minimal": {
+        "color_background": "#FAF9F6", "color_foreground": "#1E2028",
+        "color_highlight_word": "#111318", "color_highlight_reading": "#4A6B82",
+        "background_opacity": 248,
+        "border_color": "#DEDBD2", "border_radius": 10, "border_width": 1
+    },
     "Nazeka": {
         "color_background": "#2E2E2E", "color_foreground": "#F0F0F0",
         "color_highlight_word": "#88D8FF", "color_highlight_reading": "#90EE90",
@@ -47,6 +60,162 @@ THEMES = {
     "Custom": {}
 }
 
+_SETTINGS_STYLESHEET = """
+QDialog {
+    background-color: #14161C;
+    color: #E6E9EF;
+}
+QWidget {
+    color: #E6E9EF;
+    font-size: 13px;
+}
+QTabWidget::pane {
+    border: none;
+    border-top: 1px solid #252934;
+    background: transparent;
+}
+QTabBar::tab {
+    background: transparent;
+    color: #8A93A6;
+    padding: 8px 11px;
+    margin-right: 2px;
+    border: none;
+    border-bottom: 2px solid transparent;
+    font-weight: 500;
+}
+QTabBar::tab:hover {
+    color: #D2D7E2;
+}
+QTabBar::tab:selected {
+    color: #F5F7FA;
+    border-bottom: 2px solid #8FB3D9;
+}
+QScrollArea, QScrollArea > QWidget > QWidget {
+    background: transparent;
+    border: none;
+}
+QGroupBox {
+    background-color: #1A1D25;
+    border: 1px solid #262A36;
+    border-radius: 8px;
+    margin-top: 18px;
+    padding: 14px 12px 12px 12px;
+    font-weight: 600;
+    color: #D5DAE4;
+}
+QGroupBox::title {
+    subcontrol-origin: margin;
+    subcontrol-position: top left;
+    left: 10px;
+    padding: 0 6px;
+    color: #9AA3B5;
+    font-size: 12px;
+    font-weight: 600;
+}
+QLabel {
+    background: transparent;
+    color: #C8CEDB;
+}
+QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {
+    background-color: #14161C;
+    border: 1px solid #2C3140;
+    border-radius: 6px;
+    padding: 5px 8px;
+    color: #E6E9EF;
+    min-height: 20px;
+}
+QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus {
+    border: 1px solid #8FB3D9;
+}
+QComboBox::drop-down {
+    border: none;
+    width: 22px;
+}
+QComboBox QAbstractItemView {
+    background-color: #1A1D25;
+    border: 1px solid #2C3140;
+    selection-background-color: #2A3242;
+    color: #E6E9EF;
+}
+QCheckBox {
+    spacing: 8px;
+    color: #D2D7E2;
+}
+QCheckBox::indicator {
+    width: 16px;
+    height: 16px;
+    border-radius: 4px;
+    border: 1px solid #3A4154;
+    background-color: #14161C;
+}
+QCheckBox::indicator:checked {
+    background-color: #8FB3D9;
+    border: 1px solid #8FB3D9;
+}
+QSlider::groove:horizontal {
+    height: 4px;
+    background: #2A2E3A;
+    border-radius: 2px;
+}
+QSlider::handle:horizontal {
+    background: #8FB3D9;
+    width: 14px;
+    height: 14px;
+    margin: -5px 0;
+    border-radius: 7px;
+}
+QPushButton {
+    background-color: #222631;
+    border: 1px solid #313748;
+    border-radius: 6px;
+    padding: 6px 14px;
+    color: #E6E9EF;
+}
+QPushButton:hover {
+    background-color: #2B303E;
+    border-color: #414960;
+}
+QPushButton#primaryButton {
+    background-color: #8FB3D9;
+    border: 1px solid #8FB3D9;
+    color: #111318;
+    font-weight: 600;
+}
+QPushButton#primaryButton:hover {
+    background-color: #A2C2E4;
+}
+QScrollBar:vertical {
+    background: transparent;
+    width: 8px;
+    margin: 2px;
+}
+QScrollBar::handle:vertical {
+    background: #2E3444;
+    border-radius: 4px;
+    min-height: 24px;
+}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+    height: 0px;
+}
+"""
+
+
+def _wrap_in_scroll_area(widget: QWidget) -> QScrollArea:
+    scroll = QScrollArea()
+    scroll.setWidgetResizable(True)
+    scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+    scroll.setFrameShape(QFrame.Shape.NoFrame)
+    scroll.setWidget(widget)
+    return scroll
+
+
+def _resolve_icon_path() -> str:
+    base = getattr(sys, "_MEIPASS", os.path.abspath("."))
+    candidate = os.path.join(base, "src", "resources", "icon.ico")
+    if os.path.exists(candidate):
+        return candidate
+    return "icon.ico"
+
 
 class SettingsDialog(QDialog):
     def __init__(self, ocr_processor: OcrProcessor, popup_window: Popup, input_loop: InputLoop, tray_icon, lookup, parent=None):
@@ -58,10 +227,16 @@ class SettingsDialog(QDialog):
         self.lookup = lookup
 
         self.setWindowTitle(f"{APP_NAME} Settings")
-        self.setWindowIcon(QIcon("icon.ico"))
+        self.setWindowIcon(QIcon(_resolve_icon_path()))
+        self.setStyleSheet(_SETTINGS_STYLESHEET)
+        self.setMinimumWidth(600)
+        self.resize(640, 640)
 
         main_layout = QVBoxLayout(self)
+        main_layout.setContentsMargins(16, 12, 16, 14)
+        main_layout.setSpacing(12)
         tabs = QTabWidget()
+        tabs.tabBar().setExpanding(False)
         main_layout.addWidget(tabs)
 
         # --- Tab 1: General & Capture ---
@@ -187,7 +362,7 @@ class SettingsDialog(QDialog):
         general_group.setLayout(general_layout)
         tab_general_layout.addWidget(general_group)
         tab_general_layout.addStretch()
-        tabs.addTab(tab_general, "General && Capture")
+        tabs.addTab(_wrap_in_scroll_area(tab_general), "General && Capture")
 
         # --- Tab 2: Advanced OCR & Models ---
         tab_advanced = QWidget()
@@ -284,7 +459,7 @@ class SettingsDialog(QDialog):
         vlm_group.setLayout(vlm_layout)
         tab_advanced_layout.addWidget(vlm_group)
         tab_advanced_layout.addStretch()
-        tabs.addTab(tab_advanced, "Advanced OCR && Models")
+        tabs.addTab(_wrap_in_scroll_area(tab_advanced), "Advanced OCR && Models")
 
         # --- Tab 3: Appearance & Popup ---
         tab_appearance = QWidget()
@@ -363,6 +538,10 @@ class SettingsDialog(QDialog):
         self.compact_check = QCheckBox()
         self.compact_check.setChecked(config.compact_mode)
         theme_layout.addRow("  Compact Mode:", self.compact_check)
+        self.show_action_bar_check = QCheckBox()
+        self.show_action_bar_check.setChecked(config.show_action_bar)
+        self.show_action_bar_check.setToolTip("Show the top shortcut bar (Audio, Anki, Copy, Jisho, DeepL) inside the popup.")
+        theme_layout.addRow("  Show Action Bar:", self.show_action_bar_check)
         self.show_deconjugation = QCheckBox()
         self.show_deconjugation.setChecked(config.show_deconjugation)
         theme_layout.addRow("  Show Deconjugation:", self.show_deconjugation)
@@ -400,7 +579,7 @@ class SettingsDialog(QDialog):
         size_group.setLayout(size_layout)
         tab_appearance_layout.addWidget(size_group)
         tab_appearance_layout.addStretch()
-        tabs.addTab(tab_appearance, "Appearance && Popup")
+        tabs.addTab(_wrap_in_scroll_area(tab_appearance), "Appearance && Popup")
 
         # --- Tab 4: Dictionaries & Bridge ---
         tab_dicts = QWidget()
@@ -448,9 +627,12 @@ class SettingsDialog(QDialog):
         bridge_group.setLayout(bridge_layout)
         tab_dicts_layout.addWidget(bridge_group)
         tab_dicts_layout.addStretch()
-        tabs.addTab(tab_dicts, "Dictionaries && Bridge")
+        tabs.addTab(_wrap_in_scroll_area(tab_dicts), "Dictionaries && Bridge")
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        save_btn = buttons.button(QDialogButtonBox.StandardButton.Save)
+        if save_btn:
+            save_btn.setObjectName("primaryButton")
         buttons.accepted.connect(self.save_and_accept)
         buttons.rejected.connect(self.reject)
         main_layout.addWidget(buttons)
@@ -473,10 +655,13 @@ class SettingsDialog(QDialog):
     def _update_color_buttons(self):
         for key, btn in self.color_widgets.items():
             color_hex = getattr(config, key)
-            btn.setText(color_hex)
+            btn.setText(color_hex.upper())
             q_color = QColor(color_hex)
-            text_color = "#000000" if q_color.lightness() > 127 else "#FFFFFF"
-            btn.setStyleSheet(f"background-color: {color_hex}; color: {text_color};")
+            text_color = "#14161C" if q_color.lightness() > 127 else "#F0F2F6"
+            btn.setStyleSheet(
+                f"background-color: {color_hex}; color: {text_color}; "
+                f"border: 1px solid #353B4B; border-radius: 6px; padding: 4px 12px; font-weight: 500;"
+            )
 
     def pick_color(self, key, btn):
         color = QColorDialog.getColor(QColor(getattr(config, key)), self)
@@ -541,6 +726,7 @@ class SettingsDialog(QDialog):
         config.enabled_dictionaries = enabled_dicts
 
         config.compact_mode = self.compact_check.isChecked()
+        config.show_action_bar = self.show_action_bar_check.isChecked()
         config.show_deconjugation = self.show_deconjugation.isChecked()
         config.show_pos = self.show_pos_check.isChecked()
         config.show_tags = self.show_tags_check.isChecked()
