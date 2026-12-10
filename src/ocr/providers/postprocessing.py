@@ -1,14 +1,45 @@
 # src/ocr/providers/postprocessing.py
 import logging
-import statistics
-from typing import List, Tuple
+import re
+from typing import Dict, List, Optional, Tuple
 
 from src.ocr.interface import Paragraph, Word, BoundingBox
 
 logger = logging.getLogger(__name__)
 
-FURIGANA_VERTICAL_WIDTH_THRESHOLD = 0.65
-FURIGANA_HORIZONTAL_HEIGHT_THRESHOLD = 0.65
+FURIGANA_VERTICAL_WIDTH_THRESHOLD = 0.72
+FURIGANA_HORIZONTAL_HEIGHT_THRESHOLD = 0.72
+KANA_ONLY_REGEX = re.compile(r'^[\u3040-\u309F\u30A0-\u30FF\u30FC\u30FB\u309D\u309E\u30FD\u30FE\s]+$')
+
+
+def distribute_chars_to_words(text: str, bx0: float, by0: float, bx1: float, by1: float,
+                              img_w: int, img_h: int, is_vertical: bool) -> List[Word]:
+    """Splits a recognized line string into evenly spaced character Words inside a pixel box."""
+    n = max(1, len(text))
+    bw = max(1e-6, (bx1 - bx0) / img_w)
+    bh = max(1e-6, (by1 - by0) / img_h)
+    cx = (bx0 + bx1) / 2.0 / img_w
+    cy = (by0 + by1) / 2.0 / img_h
+    words: List[Word] = []
+    if is_vertical:
+        step = bh / n
+        top = by0 / img_h
+        for i, ch in enumerate(text):
+            words.append(Word(
+                text=ch,
+                separator="",
+                box=BoundingBox(center_x=cx, center_y=top + (i + 0.5) * step, width=bw, height=step),
+            ))
+    else:
+        step = bw / n
+        left = bx0 / img_w
+        for i, ch in enumerate(text):
+            words.append(Word(
+                text=ch,
+                separator="",
+                box=BoundingBox(center_x=left + (i + 0.5) * step, center_y=cy, width=step, height=bh),
+            ))
+    return words
 
 
 def _merge_bounding_boxes(boxes: List[BoundingBox]) -> BoundingBox:
@@ -60,7 +91,10 @@ def _are_lines_adjacent(line1: Paragraph, line2: Paragraph) -> bool:
         return has_enough_overlap and vertical_distance_ok
 
 
-def _merge_lines_into_paragraph(lines: List[Paragraph]) -> Paragraph:
+def _merge_lines_into_paragraph(
+    lines: List[Paragraph],
+    furigana_by_host: Optional[Dict[int, List[Paragraph]]] = None,
+) -> Paragraph:
     """Merges a list of single-line Paragraphs into one cohesive Paragraph."""
     if not lines:
         return None
@@ -77,11 +111,19 @@ def _merge_lines_into_paragraph(lines: List[Paragraph]) -> Paragraph:
     all_words: List[Word] = []
     full_text_parts: List[str] = []
     all_boxes: List[BoundingBox] = []
+    furigana_hints: List[Tuple[BoundingBox, str]] = []
 
     for line in lines:
         all_words.extend(line.words)
         full_text_parts.append(line.full_text)
         all_boxes.append(line.box)
+        if furigana_by_host:
+            for furi in furigana_by_host.get(id(line), ()):
+                furi_text = furi.full_text.strip()
+                if furi_text:
+                    furigana_hints.append((furi.box, furi_text))
+        if line.furigana_hints:
+            furigana_hints.extend(line.furigana_hints)
 
     full_text = "".join(full_text_parts)
     merged_box = _merge_bounding_boxes(all_boxes)
@@ -90,59 +132,93 @@ def _merge_lines_into_paragraph(lines: List[Paragraph]) -> Paragraph:
         full_text=full_text,
         words=all_words,
         box=merged_box,
-        is_vertical=is_vertical
+        is_vertical=is_vertical,
+        furigana_hints=tuple(furigana_hints),
     )
 
 
-# NEW FUNCTION TO DETECT FURIGANA
+def _is_furigana_of(cand: Paragraph, host: Paragraph) -> bool:
+    """Returns True if `cand` is a small furigana annotation adjacent to `host`."""
+    if cand is host or cand.is_vertical != host.is_vertical:
+        return False
+
+    cb, hb = cand.box, host.box
+    if cand.is_vertical:
+        if cb.width >= hb.width * FURIGANA_VERTICAL_WIDTH_THRESHOLD:
+            return False
+        if cb.height > hb.height * 1.15:
+            return False
+        y_overlap = max(
+            0.0,
+            min(cb.center_y + cb.height / 2, hb.center_y + hb.height / 2)
+            - max(cb.center_y - cb.height / 2, hb.center_y - hb.height / 2),
+        )
+        if y_overlap < min(cb.height, hb.height) * 0.3:
+            return False
+        right_gap = (cb.center_x - cb.width / 2) - (hb.center_x + hb.width / 2)
+        left_gap = (hb.center_x - hb.width / 2) - (cb.center_x + cb.width / 2)
+        return (
+            (-0.25 * hb.width <= right_gap <= 0.85 * hb.width)
+            or (-0.25 * hb.width <= left_gap <= 0.85 * hb.width)
+        )
+    else:
+        if cb.height >= hb.height * FURIGANA_HORIZONTAL_HEIGHT_THRESHOLD:
+            return False
+        if cb.width > hb.width * 1.15:
+            return False
+        x_overlap = max(
+            0.0,
+            min(cb.center_x + cb.width / 2, hb.center_x + hb.width / 2)
+            - max(cb.center_x - cb.width / 2, hb.center_x - hb.width / 2),
+        )
+        if x_overlap < min(cb.width, hb.width) * 0.3:
+            return False
+        above_gap = (hb.center_y - hb.height / 2) - (cb.center_y + cb.height / 2)
+        below_gap = (cb.center_y - cb.height / 2) - (hb.center_y + hb.height / 2)
+        return (
+            (-0.25 * hb.height <= above_gap <= 0.85 * hb.height)
+            or (-0.25 * hb.height <= below_gap <= 0.85 * hb.height)
+        )
+
+
+def _classify_lines_with_furigana(
+        lines: List[Paragraph]
+) -> Tuple[List[Paragraph], List[Paragraph], Dict[int, List[Paragraph]]]:
+    """Separates main lines from furigana and pairs each furigana line with its closest host line."""
+    main_lines: List[Paragraph] = []
+    furigana_lines: List[Paragraph] = []
+    furigana_by_host: Dict[int, List[Paragraph]] = {}
+
+    for line in lines:
+        text = line.full_text.strip()
+        hosts = [other for other in lines if _is_furigana_of(line, other)] if (text and KANA_ONLY_REGEX.match(text)) else []
+        if hosts:
+            furigana_lines.append(line)
+            closest_host = min(
+                hosts,
+                key=lambda h: (h.box.center_x - line.box.center_x) ** 2 + (h.box.center_y - line.box.center_y) ** 2,
+            )
+            furigana_by_host.setdefault(id(closest_host), []).append(line)
+        else:
+            main_lines.append(line)
+
+    return main_lines, furigana_lines, furigana_by_host
+
+
 def _classify_lines_by_size(
         lines: List[Paragraph]
 ) -> Tuple[List[Paragraph], List[Paragraph]]:
     """
-    Separates lines into main text and furigana based on their size.
+    Separates lines into main text and furigana using local kana-aware neighbor checks.
 
-    Furigana is much smaller than the main text. This function calculates the
-    median size (width for vertical, height for horizontal) and classifies
-    any significantly smaller lines as furigana.
+    A line is classified as furigana only when its text is kana-only and it sits
+    adjacent to a noticeably larger line of the same orientation. This avoids
+    skewing when a screen has large titles or many furigana lines.
 
     Returns:
         A tuple containing two lists: (main_lines, furigana_lines).
     """
-    main_lines: List[Paragraph] = []
-    furigana_lines: List[Paragraph] = []
-
-    vertical_lines = [p for p in lines if p.is_vertical]
-    horizontal_lines = [p for p in lines if not p.is_vertical]
-
-    if vertical_lines:
-        # For vertical text, furigana lines are much thinner (smaller width)
-        widths = [p.box.width for p in vertical_lines]
-        if len(widths) > 1:
-            median_width = statistics.median(widths)
-            threshold = median_width * FURIGANA_VERTICAL_WIDTH_THRESHOLD
-            for line in vertical_lines:
-                if line.box.width < threshold:
-                    furigana_lines.append(line)
-                else:
-                    main_lines.append(line)
-        else:
-            # If there's only one line, it's main text by definition
-            main_lines.extend(vertical_lines)
-
-    if horizontal_lines:
-        # For horizontal text, furigana lines are much shorter (smaller height)
-        heights = [p.box.height for p in horizontal_lines]
-        if len(heights) > 1:
-            median_height = statistics.median(heights)
-            threshold = median_height * FURIGANA_HORIZONTAL_HEIGHT_THRESHOLD
-            for line in horizontal_lines:
-                if line.box.height < threshold:
-                    furigana_lines.append(line)
-                else:
-                    main_lines.append(line)
-        else:
-            main_lines.extend(horizontal_lines)
-
+    main_lines, furigana_lines, _ = _classify_lines_with_furigana(lines)
     return main_lines, furigana_lines
 
 
@@ -152,13 +228,14 @@ def group_lines_into_paragraphs(lines: List[Paragraph]) -> List[Paragraph]:
     multi-line Paragraphs based on proximity and orientation.
 
     This version includes a preprocessing step to identify and separate
-    furigana, which is then excluded from the main paragraph grouping logic.
+    furigana, which is then excluded from the main paragraph grouping logic,
+    while attaching adjacent furigana hints onto host paragraphs for lookup disambiguation.
     """
     if not lines:
         return []
 
     # Classify lines into main text and furigana
-    main_lines, furigana_lines = _classify_lines_by_size(lines)
+    main_lines, furigana_lines, furigana_by_host = _classify_lines_with_furigana(lines)
     logger.debug(f"Identified and separated {len(furigana_lines)} furigana lines.")
 
     # Separate main lines by orientation for processing
@@ -183,7 +260,7 @@ def group_lines_into_paragraphs(lines: List[Paragraph]) -> List[Paragraph]:
                 else:
                     i += 1
 
-            merged_para = _merge_lines_into_paragraph(current_group)
+            merged_para = _merge_lines_into_paragraph(current_group, furigana_by_host=furigana_by_host)
             if merged_para:
                 processed_paragraphs.append(merged_para)
 

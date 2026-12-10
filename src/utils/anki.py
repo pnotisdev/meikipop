@@ -6,8 +6,10 @@ import logging
 logger = logging.getLogger(__name__)
 
 class AnkiConnect:
-    def __init__(self, url="http://127.0.0.1:8765"):
+    def __init__(self, url="http://127.0.0.1:8765", timeout=(0.5, 2.0)):
         self.url = url
+        self.timeout = timeout
+        self._session = requests.Session()
 
     def invoke(self, action, **params):
         requestJson = json.dumps({
@@ -16,9 +18,12 @@ class AnkiConnect:
             "params": params
         })
         try:
-            response = requests.post(self.url, requestJson).json()
+            response = self._session.post(self.url, data=requestJson, timeout=self.timeout).json()
         except requests.exceptions.ConnectionError:
             logger.error("Failed to connect to AnkiConnect. Is Anki running?")
+            return None
+        except (requests.exceptions.Timeout, requests.RequestException, ValueError) as e:
+            logger.debug(f"AnkiConnect request '{action}' failed: {e}")
             return None
 
         if len(response) != 2:

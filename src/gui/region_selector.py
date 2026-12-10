@@ -20,7 +20,9 @@ class RegionSelector(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
 
-        self.setGeometry(self.get_current_screen(QCursor.pos()).geometry())
+        screen = self.get_current_screen(QCursor.pos()) or QGuiApplication.primaryScreen()
+        if screen:
+            self.setGeometry(screen.geometry())
 
         # Window setup for a seamless overlay
         self.setWindowFlags(

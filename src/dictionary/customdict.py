@@ -3,11 +3,13 @@ import hashlib
 import json
 import logging
 import pickle
+import threading
 import time
 import os
 import sqlite3
 import zipfile
 import concurrent.futures
+from bisect import bisect_right
 from collections import defaultdict, OrderedDict
 from typing import List, Any
 
@@ -43,13 +45,23 @@ class CompactEntry:
 _NOT_FOUND = object()
 
 
+def _configure_readonly_sqlite(conn: sqlite3.Connection) -> None:
+    """Apply read-only performance PRAGMAs to a dictionary SQLite connection."""
+    conn.execute("PRAGMA query_only = ON")
+    conn.execute("PRAGMA temp_store = MEMORY")
+    conn.execute("PRAGMA cache_size = -16000")
+    conn.execute("PRAGMA mmap_size = 67108864")
+
+
 class SqliteEntryList:
-    def __init__(self, conn: sqlite3.Connection):
+    def __init__(self, conn: sqlite3.Connection, lock: threading.RLock = None):
         self.conn = conn
-        self.cursor = conn.cursor()
-        # Cache the length
-        self.cursor.execute("SELECT COUNT(*) FROM entries")
-        self._len = self.cursor.fetchone()[0]
+        self._lock = lock or threading.RLock()
+        with self._lock:
+            self.cursor = conn.cursor()
+            # Cache the length
+            self.cursor.execute("SELECT COUNT(*) FROM entries")
+            self._len = self.cursor.fetchone()[0]
         # Entries are immutable for the lifetime of this connection (a dictionary
         # reload builds a brand new Dictionary/connection from scratch), so a bounded
         # LRU is safe here and avoids a cursor+SELECT+unpickle round trip on every
@@ -66,52 +78,71 @@ class SqliteEntryList:
         if index < 0 or index >= self._len:
             raise IndexError("list index out of range")
 
-        if index in self._cache:
-            self._cache.move_to_end(index)
-            return self._cache[index]
+        with self._lock:
+            if index in self._cache:
+                self._cache.move_to_end(index)
+                return self._cache[index]
 
-        # Fetch blob
-        cursor = self.conn.cursor()
-        cursor.execute("SELECT data FROM entries WHERE id = ?", (index,))
-        row = cursor.fetchone()
-        if row:
-            entry = pickle.loads(row[0])
-            self._cache[index] = entry
-            if len(self._cache) > self._cache_max:
-                self._cache.popitem(last=False)
-            return entry
+            # Fetch blob
+            cursor = self.conn.cursor()
+            cursor.execute("SELECT data FROM entries WHERE id = ?", (index,))
+            row = cursor.fetchone()
+            if row:
+                entry = pickle.loads(row[0])
+                self._cache[index] = entry
+                if len(self._cache) > self._cache_max:
+                    self._cache.popitem(last=False)
+                return entry
         raise IndexError(f"Entry {index} not found in DB")
 
     def __iter__(self):
-        cursor = self.conn.cursor()
-        cursor.execute("SELECT data FROM entries ORDER BY id")
-        while True:
-            rows = cursor.fetchmany(1000)
-            if not rows: break
-            for row in rows:
-                yield pickle.loads(row[0])
+        with self._lock:
+            cursor = self.conn.cursor()
+            cursor.execute("SELECT data FROM entries ORDER BY id")
+            while True:
+                rows = cursor.fetchmany(1000)
+                if not rows:
+                    break
+                for row in rows:
+                    yield pickle.loads(row[0])
 
     def get_many(self, indices) -> dict:
-        """Batch-fetch entries by id in as few round-trips as possible."""
+        """Batch-fetch entries by id, honoring and populating the bounded LRU cache."""
         result = {}
-        indices = list(dict.fromkeys(indices))  # de-dup, preserve order
-        if not indices:
+        unique_indices = list(dict.fromkeys(indices))  # de-dup, preserve order
+        if not unique_indices:
             return result
 
-        cursor = self.conn.cursor()
-        CHUNK = 500  # stay under SQLite's default host-parameter limit
-        for start in range(0, len(indices), CHUNK):
-            chunk = indices[start:start + CHUNK]
-            placeholders = ",".join("?" for _ in chunk)
-            cursor.execute(f"SELECT id, data FROM entries WHERE id IN ({placeholders})", chunk)
-            for entry_id, data in cursor.fetchall():
-                result[entry_id] = pickle.loads(data)
+        with self._lock:
+            missing = []
+            for idx in unique_indices:
+                if idx in self._cache:
+                    self._cache.move_to_end(idx)
+                    result[idx] = self._cache[idx]
+                else:
+                    missing.append(idx)
+
+            if missing:
+                cursor = self.conn.cursor()
+                CHUNK = 500  # stay under SQLite's default host-parameter limit
+                for start in range(0, len(missing), CHUNK):
+                    chunk = missing[start:start + CHUNK]
+                    placeholders = ",".join("?" for _ in chunk)
+                    cursor.execute(f"SELECT id, data FROM entries WHERE id IN ({placeholders})", chunk)
+                    for entry_id, data in cursor.fetchall():
+                        entry = pickle.loads(data)
+                        result[entry_id] = entry
+                        self._cache[entry_id] = entry
+                        if len(self._cache) > self._cache_max:
+                            self._cache.popitem(last=False)
         return result
 
+
 class SqliteLookupMap:
-    def __init__(self, conn: sqlite3.Connection, table_name: str):
+    def __init__(self, conn: sqlite3.Connection, table_name: str, lock: threading.RLock = None):
         self.conn = conn
         self.table_name = table_name
+        self._lock = lock or threading.RLock()
         # Same reasoning as SqliteEntryList: content is immutable for this
         # connection's lifetime, and misses are worth caching too since the
         # lookup algorithm tries many candidate prefixes/forms that don't exist.
@@ -119,63 +150,112 @@ class SqliteLookupMap:
         self._cache_max = 4096
 
     def get(self, key: str, default=None):
-        if key in self._cache:
-            self._cache.move_to_end(key)
-            cached = self._cache[key]
-            return default if cached is _NOT_FOUND else cached
+        with self._lock:
+            if key in self._cache:
+                self._cache.move_to_end(key)
+                cached = self._cache[key]
+                return default if cached is _NOT_FOUND else cached
 
-        cursor = self.conn.cursor()
-        cursor.execute(f"SELECT entry_ids FROM {self.table_name} WHERE text = ?", (key,))
-        row = cursor.fetchone()
-        result = pickle.loads(row[0]) if row else _NOT_FOUND
+            cursor = self.conn.cursor()
+            cursor.execute(f"SELECT entry_ids FROM {self.table_name} WHERE text = ?", (key,))
+            row = cursor.fetchone()
+            result = pickle.loads(row[0]) if row else _NOT_FOUND
 
-        self._cache[key] = result
-        if len(self._cache) > self._cache_max:
-            self._cache.popitem(last=False)
-        return default if result is _NOT_FOUND else result
+            self._cache[key] = result
+            if len(self._cache) > self._cache_max:
+                self._cache.popitem(last=False)
+            return default if result is _NOT_FOUND else result
 
-class MergedEntryList:
-    """Wraps a SqliteEntryList (base) + a plain list (extra) as a single indexable sequence."""
-    def __init__(self, sqlite_entries: 'SqliteEntryList', extra: list):
-        self._sqlite = sqlite_entries
-        self._extra = extra  # held by reference – grows as user dicts are added
+
+class MultiSourceEntryList:
+    """Combines multiple SQLite entry shards and in-memory lists under one indexable sequence."""
+    def __init__(self, initial_sqlite: 'SqliteEntryList' = None, extra: list = None):
+        self._segments: list[tuple[int, int, Any]] = []
+        self._offsets: list[int] = []
+        self._total_len = 0
+        if initial_sqlite is not None:
+            self.add_shard(initial_sqlite)
+        if extra:
+            self.add_shard(extra)
+
+    def add_shard(self, source) -> int:
+        length = len(source)
+        offset = self._total_len
+        if length > 0:
+            self._segments.append((offset, length, source))
+            self._offsets.append(offset)
+            self._total_len += length
+        return offset
 
     def __len__(self):
-        return len(self._sqlite) + len(self._extra)
+        return self._total_len
+
+    def _locate(self, index: int):
+        if index < 0 or index >= self._total_len:
+            raise IndexError("list index out of range")
+        seg_idx = bisect_right(self._offsets, index) - 1
+        offset, length, source = self._segments[seg_idx]
+        return offset, source
 
     def __getitem__(self, index):
-        sqlite_len = len(self._sqlite)
-        if index < sqlite_len:
-            return self._sqlite[index]
-        return self._extra[index - sqlite_len]
+        offset, source = self._locate(index)
+        return source[index - offset]
 
     def __iter__(self):
-        yield from self._sqlite
-        yield from self._extra
+        for _offset, _length, source in self._segments:
+            yield from source
 
     def get_many(self, indices) -> dict:
-        """Batch-fetch entries by index, splitting between the SQLite base and the in-memory extras."""
-        sqlite_len = len(self._sqlite)
-        sqlite_indices = [i for i in indices if i < sqlite_len]
-        extra_indices = [i for i in indices if i >= sqlite_len]
+        """Batch-fetch entries by global index across SQLite shards and in-memory lists."""
+        result = {}
+        by_segment: dict[int, list[int]] = {}
+        for idx in dict.fromkeys(indices):
+            if idx < 0 or idx >= self._total_len:
+                continue
+            seg_idx = bisect_right(self._offsets, idx) - 1
+            by_segment.setdefault(seg_idx, []).append(idx)
 
-        result = self._sqlite.get_many(sqlite_indices) if sqlite_indices else {}
-        for i in extra_indices:
-            result[i] = self._extra[i - sqlite_len]
+        for seg_idx, global_ids in by_segment.items():
+            offset, _length, source = self._segments[seg_idx]
+            if isinstance(source, SqliteEntryList):
+                local_ids = [gid - offset for gid in global_ids]
+                fetched = source.get_many(local_ids)
+                for lid, entry in fetched.items():
+                    result[offset + lid] = entry
+            else:
+                for gid in global_ids:
+                    result[gid] = source[gid - offset]
         return result
 
 
-class MergedLookupMap:
-    """Merges results from a SqliteLookupMap and a plain dict overlay."""
-    def __init__(self, sqlite_map: 'SqliteLookupMap', extra: dict):
-        self._sqlite = sqlite_map
-        self._extra = extra  # held by reference
+class MultiSourceLookupMap:
+    """Merges results from multiple SqliteLookupMap shards and an in-memory dict overlay."""
+    def __init__(self, initial_sqlite: 'SqliteLookupMap' = None, extra: dict = None):
+        self._sqlite_shards: list[tuple[int, SqliteLookupMap]] = []
+        self._extra = extra if extra is not None else {}
+        if initial_sqlite is not None:
+            self.add_sqlite_shard(0, initial_sqlite)
+
+    def add_sqlite_shard(self, offset: int, sqlite_map: 'SqliteLookupMap'):
+        self._sqlite_shards.append((offset, sqlite_map))
 
     def get(self, key: str, default=None):
-        sqlite_result = self._sqlite.get(key, [])
-        extra_result = self._extra.get(key, [])
-        combined = sqlite_result + extra_result
+        combined = []
+        for offset, shard in self._sqlite_shards:
+            ids = shard.get(key)
+            if ids:
+                if offset == 0:
+                    combined.extend(ids)
+                else:
+                    combined.extend(eid + offset for eid in ids)
+        extra_ids = self._extra.get(key)
+        if extra_ids:
+            combined.extend(extra_ids)
         return combined if combined else default
+
+
+MergedEntryList = MultiSourceEntryList
+MergedLookupMap = MultiSourceLookupMap
 
 
 class Dictionary:
@@ -192,12 +272,41 @@ class Dictionary:
         self._extra_lookup_kan: dict = defaultdict(list)
         self._extra_lookup_kana: dict = defaultdict(list)
         self._sqlite_mode: bool = False
+        self._connections: list[sqlite3.Connection] = []
         self.pitch_map = {}
         self.audio_map = {}
 
+    def close(self):
+        """Close all open SQLite dictionary connections."""
+        for conn in self._connections:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        self._connections.clear()
+        self.conn = None
+
+    def _ensure_multi_source_mode(self):
+        """Ensure entries and lookup maps use MultiSource wrappers so SQLite shards can attach."""
+        if isinstance(self.entries, MultiSourceEntryList):
+            return
+        old_entries = self.entries
+        old_kan = self.lookup_kan
+        old_kana = self.lookup_kana
+        self.entries = MultiSourceEntryList()
+        if old_entries:
+            self.entries.add_shard(old_entries)
+        for k, ids in old_kan.items():
+            self._extra_lookup_kan[k].extend(ids)
+        for k, ids in old_kana.items():
+            self._extra_lookup_kana[k].extend(ids)
+        self.lookup_kan = MultiSourceLookupMap(extra=self._extra_lookup_kan)
+        self.lookup_kana = MultiSourceLookupMap(extra=self._extra_lookup_kana)
+        self._sqlite_mode = True
+
     def get_entries_batch(self, indices) -> dict:
         """Batch-fetch entries by index. Avoids one SQLite round-trip per index when in SQLite mode."""
-        if self._sqlite_mode:
+        if hasattr(self.entries, 'get_many'):
             return self.entries.get_many(indices)
         return {i: self.entries[i] for i in dict.fromkeys(indices)}
 
@@ -281,8 +390,13 @@ class Dictionary:
                 try:
                     result = future.result()
                     if result:
-                        entries, source_name = result
-                        self._add_entries(entries, source_name)
+                        kind = result[0]
+                        if kind == "sqlite":
+                            _, db_path, source_name = result
+                            self._add_sqlite_shard(db_path, source_name)
+                        else:
+                            entries, source_name = result
+                            self._add_entries(entries, source_name)
                 except Exception as e:
                     logger.error(f"Error loading dictionary: {e}")
 
@@ -290,13 +404,19 @@ class Dictionary:
         """Imports a single Yomichan/Yomitan dictionary ZIP."""
         result = self._load_yomichan_zip_entries(zip_path)
         if result:
-            self._add_entries(*result)
+            if result[0] == "sqlite":
+                self._add_sqlite_shard(result[1], result[2])
+            else:
+                self._add_entries(*result)
 
     def import_yomichan_folder(self, dir_path: str):
         """Imports a single Yomichan/Yomitan dictionary directory."""
         result = self._load_yomichan_folder_entries(dir_path)
         if result:
-            self._add_entries(*result)
+            if result[0] == "sqlite":
+                self._add_sqlite_shard(result[1], result[2])
+            else:
+                self._add_entries(*result)
 
     def _is_cedict_zip(self, zip_path: str) -> bool:
         """Returns True if the ZIP is a CC-CEDICT file (contains a .u8 data file)."""
@@ -379,27 +499,164 @@ class Dictionary:
             logger.error(f"Failed to parse CC-CEDICT zip {zip_path}: {e}", exc_info=True)
             return None
 
+    def _is_db_cache_fresh(self, source_path: str, db_path: str) -> bool:
+        if not os.path.exists(db_path):
+            return False
+        try:
+            return self._get_latest_mtime(source_path) <= os.path.getmtime(db_path)
+        except OSError:
+            return False
+
+    def _write_yomichan_sqlite_cache(self, data: tuple, db_path: str) -> bool:
+        """Persist parsed Yomichan dict data to an SQLite shard for low-RAM, instant startup."""
+        tmp_path = db_path + ".tmp"
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+            new_entries, frequency_map, pitch_map, audio_map = self._normalize_dict_data(data)
+
+            compact_entries = []
+            lookup_kan = defaultdict(list)
+            lookup_kana = defaultdict(list)
+            for i, entry in enumerate(new_entries):
+                if isinstance(entry, dict):
+                    ce = CompactEntry(
+                        entry['id'], entry['kebs'], entry['rebs'], entry['senses'],
+                        entry.get('raw_k_ele', []), entry.get('raw_r_ele', []), entry.get('raw_sense', [])
+                    )
+                else:
+                    ce = entry
+                compact_entries.append(ce)
+                for keb in ce.kebs:
+                    lookup_kan[keb].append(i)
+                for reb in ce.rebs:
+                    lookup_kana[reb].append(i)
+
+            logger.info(f"Building SQLite cache: {db_path}...")
+            conn = sqlite3.connect(tmp_path)
+            try:
+                cursor = conn.cursor()
+                cursor.execute("PRAGMA journal_mode = OFF")
+                cursor.execute("PRAGMA synchronous = OFF")
+                cursor.execute("CREATE TABLE entries (id INTEGER PRIMARY KEY, data BLOB)")
+                cursor.execute("CREATE TABLE lookup_kan (text TEXT PRIMARY KEY, entry_ids BLOB)")
+                cursor.execute("CREATE TABLE lookup_kana (text TEXT PRIMARY KEY, entry_ids BLOB)")
+                cursor.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value BLOB)")
+
+                cursor.execute("BEGIN TRANSACTION")
+                cursor.executemany(
+                    "INSERT INTO entries (id, data) VALUES (?, ?)",
+                    ((i, pickle.dumps(ce, protocol=pickle.HIGHEST_PROTOCOL)) for i, ce in enumerate(compact_entries)),
+                )
+                cursor.executemany(
+                    "INSERT INTO lookup_kan (text, entry_ids) VALUES (?, ?)",
+                    ((text, pickle.dumps(ids, protocol=pickle.HIGHEST_PROTOCOL)) for text, ids in lookup_kan.items()),
+                )
+                cursor.executemany(
+                    "INSERT INTO lookup_kana (text, entry_ids) VALUES (?, ?)",
+                    ((text, pickle.dumps(ids, protocol=pickle.HIGHEST_PROTOCOL)) for text, ids in lookup_kana.items()),
+                )
+                meta_data = {
+                    'frequency_map': frequency_map or {},
+                    'pitch_map': pitch_map or {},
+                    'audio_map': audio_map or {},
+                    'entry_count': len(compact_entries),
+                }
+                for k, v in meta_data.items():
+                    cursor.execute(
+                        "INSERT INTO meta (key, value) VALUES (?, ?)",
+                        (k, pickle.dumps(v, protocol=pickle.HIGHEST_PROTOCOL)),
+                    )
+                conn.commit()
+            finally:
+                conn.close()
+
+            os.replace(tmp_path, db_path)
+            return True
+        except Exception as e:
+            logger.warning(f"Failed to build SQLite cache {db_path}: {e}")
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except OSError:
+                pass
+            return False
+
+    def _add_sqlite_shard(self, db_path: str, source_name: str):
+        """Attach an SQLite user-dictionary shard to this Dictionary without loading all entries into RAM."""
+        try:
+            conn = sqlite3.connect(db_path, check_same_thread=False)
+            _configure_readonly_sqlite(conn)
+            self._connections.append(conn)
+            lock = threading.RLock()
+
+            self._ensure_multi_source_mode()
+            sqlite_entries = SqliteEntryList(conn, lock=lock)
+            offset = self.entries.add_shard(sqlite_entries)
+            if len(sqlite_entries) > 0:
+                self.lookup_kan.add_sqlite_shard(offset, SqliteLookupMap(conn, "lookup_kan", lock=lock))
+                self.lookup_kana.add_sqlite_shard(offset, SqliteLookupMap(conn, "lookup_kana", lock=lock))
+
+            cursor = conn.cursor()
+            cursor.execute("SELECT key, value FROM meta")
+            meta = {row[0]: pickle.loads(row[1]) for row in cursor.fetchall()}
+
+            frequency_map = meta.get('frequency_map', {})
+            pitch_map = meta.get('pitch_map', {})
+            audio_map = meta.get('audio_map', {})
+
+            if frequency_map:
+                self.frequency_map.update(frequency_map)
+            if pitch_map:
+                self.pitch_map.update(pitch_map)
+            if audio_map:
+                for key, sources in audio_map.items():
+                    self.audio_map.setdefault(key, []).extend(sources)
+
+            logger.info(
+                f"Imported {len(sqlite_entries)} entries, {len(frequency_map)} frequency items, "
+                f"{len(pitch_map)} pitch items, and {len(audio_map)} audio items from {source_name}"
+            )
+        except Exception as e:
+            logger.error(f"Failed to attach SQLite shard {db_path}: {e}", exc_info=True)
+
     def _load_yomichan_zip_entries(self, zip_path: str):
-        cache_path = zip_path + ".cache.pkl"
-        cached = self._load_entries_from_cache(zip_path, cache_path)
+        db_cache_path = zip_path + ".cache.db"
+        if self._is_db_cache_fresh(zip_path, db_cache_path):
+            return ("sqlite", db_cache_path, os.path.basename(zip_path) + " (SQLite Cache)")
+
+        pkl_cache_path = zip_path + ".cache.pkl"
+        cached = self._load_entries_from_cache(zip_path, pkl_cache_path)
         if cached:
+            if self._write_yomichan_sqlite_cache(cached, db_cache_path):
+                return ("sqlite", db_cache_path, os.path.basename(zip_path) + " (Converted to SQLite)")
             return cached, os.path.basename(zip_path) + " (Cached)"
-        
+
         result = parse_yomichan_zip(zip_path)
         if result and (result[0] or result[1]):
-            self._save_to_cache(result, cache_path)
+            if self._write_yomichan_sqlite_cache(result, db_cache_path):
+                return ("sqlite", db_cache_path, os.path.basename(zip_path))
+            self._save_to_cache(result, pkl_cache_path)
             return result, os.path.basename(zip_path)
         return None
 
     def _load_yomichan_folder_entries(self, dir_path: str):
-        cache_path = os.path.join(dir_path, "dictionary.cache.pkl")
-        cached = self._load_entries_from_cache(dir_path, cache_path)
+        db_cache_path = os.path.join(dir_path, "dictionary.cache.db")
+        if self._is_db_cache_fresh(dir_path, db_cache_path):
+            return ("sqlite", db_cache_path, os.path.basename(dir_path) + " (SQLite Cache)")
+
+        pkl_cache_path = os.path.join(dir_path, "dictionary.cache.pkl")
+        cached = self._load_entries_from_cache(dir_path, pkl_cache_path)
         if cached:
+            if self._write_yomichan_sqlite_cache(cached, db_cache_path):
+                return ("sqlite", db_cache_path, os.path.basename(dir_path) + " (Converted to SQLite)")
             return cached, os.path.basename(dir_path) + " (Cached)"
-            
+
         result = parse_yomichan_dir(dir_path)
         if result and (result[0] or result[1]):
-            self._save_to_cache(result, cache_path)
+            if self._write_yomichan_sqlite_cache(result, db_cache_path):
+                return ("sqlite", db_cache_path, os.path.basename(dir_path))
+            self._save_to_cache(result, pkl_cache_path)
             return result, os.path.basename(dir_path)
         return None
 
@@ -487,9 +744,8 @@ class Dictionary:
                 compact_entries.append(entry)
 
         if sqlite_mode:
-            # Base dict lives in SQLite (read-only). Extra entries go into a plain list.
-            # Indices for extra entries start after the SQLite base + any already-added extras.
-            start_index = len(self.entries) + len(self._extra_entries)
+            # Base dict / shards live in SQLite (read-only). Extra entries go into a list shard.
+            start_index = self.entries.add_shard(compact_entries)
             self._extra_entries.extend(compact_entries)
             for i, entry in enumerate(compact_entries):
                 real_index = start_index + i
@@ -639,17 +895,20 @@ class Dictionary:
         try:
             # We need to keep the connection open
             self.conn = sqlite3.connect(db_path, check_same_thread=False)
-            
+            _configure_readonly_sqlite(self.conn)
+            self._connections.append(self.conn)
+            lock = threading.RLock()
+
+            self.entries = MultiSourceEntryList()
+            self.lookup_kan = MultiSourceLookupMap(extra=self._extra_lookup_kan)
+            self.lookup_kana = MultiSourceLookupMap(extra=self._extra_lookup_kana)
+            self._sqlite_mode = True
+
             if config.enable_jmdict:
-                sqlite_entries = SqliteEntryList(self.conn)
-                self.entries = MergedEntryList(sqlite_entries, self._extra_entries)
-                self.lookup_kan = MergedLookupMap(SqliteLookupMap(self.conn, "lookup_kan"), self._extra_lookup_kan)
-                self.lookup_kana = MergedLookupMap(SqliteLookupMap(self.conn, "lookup_kana"), self._extra_lookup_kana)
-                self._sqlite_mode = True
-            else:
-                self.entries = []
-                self.lookup_kan = defaultdict(list)
-                self.lookup_kana = defaultdict(list)
+                sqlite_entries = SqliteEntryList(self.conn, lock=lock)
+                offset = self.entries.add_shard(sqlite_entries)
+                self.lookup_kan.add_sqlite_shard(offset, SqliteLookupMap(self.conn, "lookup_kan", lock=lock))
+                self.lookup_kana.add_sqlite_shard(offset, SqliteLookupMap(self.conn, "lookup_kana", lock=lock))
                 
             # Load meta
             cursor = self.conn.cursor()

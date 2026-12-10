@@ -182,8 +182,7 @@ class TrayIcon(QSystemTrayIcon):
         provider_name = action.text()
         if provider_name != config.ocr_provider:
             self.ocr_processor.switch_provider(provider_name)
-            config.ocr_provider = provider_name
-            config.save()
+            self.reapply_settings()
 
     def reapply_settings(self):
         """Updates the tray menu's checkmarks to reflect the current config."""

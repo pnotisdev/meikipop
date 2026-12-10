@@ -5,6 +5,7 @@ import threading
 import time
 import datetime
 import hashlib
+from collections import OrderedDict
 from typing import List, Optional
 
 from PyQt6.QtCore import QTimer, QPoint, QSize, QUrl
@@ -62,7 +63,19 @@ class Popup(QWidget):
         self.is_visible = False
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.process_latest_data_loop)
-        self.timer.start(10)
+        self.timer.start(16)
+
+        self._last_moved_pos = None
+        self._anki_client = None
+        self._anki_client_url = None
+        self._anki_model_fields_cache = {}
+        self._anki_presence_cache = OrderedDict()
+        self._anki_unreachable_until = 0.0
+        self._pending_presence_key = None
+        self._presence_debounce_timer = QTimer(self)
+        self._presence_debounce_timer.setSingleShot(True)
+        self._presence_debounce_timer.timeout.connect(self._trigger_debounced_presence_check)
+        self._presence_visible = False
 
         self.is_calibrated = False
         self.header_chars_per_line = 50
@@ -145,8 +158,7 @@ class Popup(QWidget):
         dedup_tag = None
 
         if dedup_key:
-            from src.utils.anki import AnkiConnect
-            anki = AnkiConnect(config.anki_url)
+            anki = self._get_anki_client()
             existing_notes, dedup_tag = self._find_anki_notes_for_key(dedup_key, anki=anki)
             if existing_notes:
                 msg = f"Already in Anki: {dedup_key}"
@@ -194,12 +206,35 @@ class Popup(QWidget):
 
     def _set_presence_label(self, text: str = "", color: str = "#8aa2b8", visible: bool = True):
         if not visible:
+            if not self._presence_visible:
+                return
             self.presence_label.clear()
             self.presence_label.hide()
+            self._presence_visible = False
             return
         self.presence_label.setStyleSheet(f"color: {color}; font-size: 12px;")
         self.presence_label.setText(text)
         self.presence_label.show()
+        self._presence_visible = True
+
+    def _get_anki_client(self):
+        from src.utils.anki import AnkiConnect
+        if self._anki_client is None or self._anki_client_url != config.anki_url:
+            self._anki_client = AnkiConnect(config.anki_url)
+            self._anki_client_url = config.anki_url
+        return self._anki_client
+
+    def _get_cached_model_fields(self, anki, model_name: str) -> List[str]:
+        cache_key = (anki.url, model_name)
+        now = time.monotonic()
+        cached = self._anki_model_fields_cache.get(cache_key)
+        if cached and (now - cached[0]) < 60.0:
+            return cached[1]
+        fields = anki.get_model_field_names(model_name)
+        if fields is not None:
+            self._anki_model_fields_cache[cache_key] = (now, fields)
+            return fields
+        return []
 
     def _dedup_tag_for_key(self, dedup_key: str) -> Optional[str]:
         if not dedup_key:
@@ -208,23 +243,22 @@ class Popup(QWidget):
         return f"mp_word_{dedup_hash}"
 
     def _find_anki_notes_for_key(self, dedup_key: str, anki=None, model_fields: Optional[List[str]] = None):
-        """Find notes matching this word/read with tag first, then front/reading fields (avoids sentence matches)."""
+        """Find notes matching this word/read with tag or front/reading fields in a single combined query."""
         if not dedup_key:
             return [], None
 
         if not anki:
-            from src.utils.anki import AnkiConnect
-            anki = AnkiConnect(config.anki_url)
+            anki = self._get_anki_client()
 
         dedup_tag = self._dedup_tag_for_key(dedup_key)
-        queries = []
+        clauses = []
 
         if dedup_tag:
-            queries.append(f'deck:"{config.anki_deck_name}" tag:{dedup_tag}')
+            clauses.append(f'tag:{dedup_tag}')
 
         try:
             if model_fields is None:
-                model_fields = anki.get_model_field_names(config.anki_model_name) or []
+                model_fields = self._get_cached_model_fields(anki, config.anki_model_name)
         except Exception as e:
             logger.debug(f"Model field lookup failed: {e}")
             model_fields = []
@@ -241,26 +275,47 @@ class Popup(QWidget):
             if explicit and explicit not in word_fields:
                 word_fields.append(explicit)
         for field_name in word_fields:
-            queries.append(f'deck:"{config.anki_deck_name}" {field_name}:"{safe_term}"')
+            clauses.append(f'{field_name}:"{safe_term}"')
 
-        existing_notes = []
-        for query in queries:
-            try:
-                found = anki.find_notes(query) or []
-                for note_id in found:
-                    if note_id not in existing_notes:
-                        existing_notes.append(note_id)
-            except Exception as e:
-                logger.debug(f"Anki query failed for '{query}': {e}")
+        if not clauses:
+            return [], dedup_tag
 
-        return existing_notes, dedup_tag
+        combined_clause = clauses[0] if len(clauses) == 1 else f"({' OR '.join(clauses)})"
+        query = f'deck:"{config.anki_deck_name}" {combined_clause}'
+
+        try:
+            found = anki.find_notes(query)
+            if found is None:
+                return None, dedup_tag
+            return list(dict.fromkeys(found)), dedup_tag
+        except Exception as e:
+            logger.debug(f"Anki query failed for '{query}': {e}")
+            return None, dedup_tag
+
+    def _trigger_debounced_presence_check(self):
+        dedup_key = self._pending_presence_key
+        if not dedup_key or not config.anki_show_hover_status or not self.is_visible:
+            return
+        if time.monotonic() < self._anki_unreachable_until:
+            return
+        threading.Thread(target=self._check_anki_presence, args=(dedup_key,), daemon=True).start()
 
     def _check_anki_presence(self, dedup_key: str):
         try:
-            from src.utils.anki import AnkiConnect
-            anki = AnkiConnect(config.anki_url)
+            if time.monotonic() < self._anki_unreachable_until:
+                return
+            anki = self._get_anki_client()
             existing_notes, _ = self._find_anki_notes_for_key(dedup_key, anki=anki)
+            if existing_notes is None:
+                self._anki_unreachable_until = time.monotonic() + 10.0
+                return
+
             is_present = bool(existing_notes)
+            cache_key = (config.anki_deck_name, config.anki_model_name, dedup_key)
+            self._anki_presence_cache[cache_key] = (time.monotonic(), is_present)
+            self._anki_presence_cache.move_to_end(cache_key)
+            if len(self._anki_presence_cache) > 512:
+                self._anki_presence_cache.popitem(last=False)
 
             def update_label():
                 if dedup_key != self._last_presence_key:
@@ -709,6 +764,7 @@ ruby:hover rt {
                 if result and result.get('error'):
                     logger.error(f"Failed to create model: {result.get('error')}")
                     return
+                self._anki_model_fields_cache.pop((anki.url, model_name), None)
                 logger.info(f"Created model: {result}")
 
         # Get model fields
@@ -908,6 +964,12 @@ ruby:hover rt {
         result = anki.add_note(deck_name, model_name, fields, audio=audio_payload, tags=tags)
         if result:
             logger.info(f"Added note: {result}")
+            dedup_key = (word or reading or "").strip()
+            if dedup_key:
+                cache_key = (deck_name, model_name, dedup_key)
+                self._anki_presence_cache[cache_key] = (time.monotonic(), True)
+                self._anki_presence_cache.move_to_end(cache_key)
+                self._anki_unreachable_until = 0.0
         else:
             logger.error(f"Failed to add note. Fields were: {preview}")
             QTimer.singleShot(0, lambda: self._show_status_message("Anki says duplicate or add failed"))
@@ -1013,57 +1075,85 @@ ruby:hover rt {
             self._calibrate_empirically()
 
         latest_data, latest_context = self.get_latest_data()
-        if latest_data and (latest_data != self._last_latest_data or latest_context != self._last_latest_context):
+        if latest_data and latest_data != self._last_latest_data:
             # update popup content
             self._update_popup_content(latest_data)
         self._last_latest_data = latest_data
         self._last_latest_context = latest_context
 
-        if latest_data and self.input_loop.is_virtual_hotkey_down():
+        if latest_data and self.input_loop.is_virtual_hotkey_down() and config.is_enabled:
             self.show_popup()
-            
-            # Check for shortcuts
-            anki_pressed = self.input_loop.is_key_pressed('alt+a')
-            if anki_pressed and not self.anki_shortcut_was_pressed:
-                self.add_to_anki(manual_crop=True)
-            self.anki_shortcut_was_pressed = anki_pressed
 
-            copy_pressed = self.input_loop.is_key_pressed('alt+c')
-            if copy_pressed and not self.copy_shortcut_was_pressed:
-                self.copy_to_clipboard()
-            self.copy_shortcut_was_pressed = copy_pressed
+            # Gate all 5 Alt+* shortcut checks behind a single 'alt' check
+            if self.input_loop.is_key_pressed('alt'):
+                anki_pressed = self.input_loop.is_key_pressed('alt+a')
+                if anki_pressed and not self.anki_shortcut_was_pressed:
+                    self.add_to_anki(manual_crop=True)
+                self.anki_shortcut_was_pressed = anki_pressed
 
-            jisho_pressed = self.input_loop.is_key_pressed('alt+j')
-            if jisho_pressed and not self.jisho_shortcut_was_pressed:
-                self.open_jisho()
-            self.jisho_shortcut_was_pressed = jisho_pressed
+                copy_pressed = self.input_loop.is_key_pressed('alt+c')
+                if copy_pressed and not self.copy_shortcut_was_pressed:
+                    self.copy_to_clipboard()
+                self.copy_shortcut_was_pressed = copy_pressed
 
-            deepl_pressed = self.input_loop.is_key_pressed('alt+d')
-            if deepl_pressed and not self.deepl_shortcut_was_pressed:
-                self.open_deepl()
-            self.deepl_shortcut_was_pressed = deepl_pressed
+                jisho_pressed = self.input_loop.is_key_pressed('alt+j')
+                if jisho_pressed and not self.jisho_shortcut_was_pressed:
+                    self.open_jisho()
+                self.jisho_shortcut_was_pressed = jisho_pressed
 
-            audio_pressed = self.input_loop.is_key_pressed('alt+p')
-            if audio_pressed and not self.audio_shortcut_was_pressed:
-                self.play_audio()
-            self.audio_shortcut_was_pressed = audio_pressed
+                deepl_pressed = self.input_loop.is_key_pressed('alt+d')
+                if deepl_pressed and not self.deepl_shortcut_was_pressed:
+                    self.open_deepl()
+                self.deepl_shortcut_was_pressed = deepl_pressed
+
+                audio_pressed = self.input_loop.is_key_pressed('alt+p')
+                if audio_pressed and not self.audio_shortcut_was_pressed:
+                    self.play_audio()
+                self.audio_shortcut_was_pressed = audio_pressed
+            else:
+                self.anki_shortcut_was_pressed = False
+                self.copy_shortcut_was_pressed = False
+                self.jisho_shortcut_was_pressed = False
+                self.deepl_shortcut_was_pressed = False
+                self.audio_shortcut_was_pressed = False
         else:
             self.hide_popup()
 
         # Optional Anki presence indicator on hover
-        if config.anki_show_hover_status and latest_data:
+        if config.anki_show_hover_status and latest_data and self.is_visible:
             entry = latest_data[0]
             presence_key = (entry.written_form or entry.reading or "").strip()
             if presence_key and presence_key != self._last_presence_key:
                 self._last_presence_key = presence_key
-                threading.Thread(target=self._check_anki_presence, args=(presence_key,), daemon=True).start()
+                cache_key = (config.anki_deck_name, config.anki_model_name, presence_key)
+                cached = self._anki_presence_cache.get(cache_key)
+                if cached and (time.monotonic() - cached[0]) < 120.0:
+                    self._anki_presence_cache.move_to_end(cache_key)
+                    if cached[1]:
+                        self._set_presence_label(text="Anki: already added", color="#7ed87e", visible=True)
+                    else:
+                        self._set_presence_label(text="Anki: new", color="#8aa2b8", visible=True)
+                else:
+                    self._pending_presence_key = presence_key
+                    self._presence_debounce_timer.start(120)
             elif not presence_key:
+                self._last_presence_key = None
+                self._pending_presence_key = None
+                if self._presence_debounce_timer.isActive():
+                    self._presence_debounce_timer.stop()
                 self._set_presence_label(visible=False)
         else:
+            self._last_presence_key = None
+            self._pending_presence_key = None
+            if self._presence_debounce_timer.isActive():
+                self._presence_debounce_timer.stop()
             self._set_presence_label(visible=False)
 
-        mouse_pos = QCursor.pos()
-        self.move_to(mouse_pos.x(), mouse_pos.y())
+        if self.is_visible:
+            mouse_pos = QCursor.pos()
+            if mouse_pos != self._last_moved_pos:
+                self._last_moved_pos = mouse_pos
+                self.move_to(mouse_pos.x(), mouse_pos.y())
 
     def _generate_entry_html(self, entry: DictionaryEntry, index: int) -> tuple[str, float]:
         # Colors
@@ -1273,6 +1363,7 @@ ruby:hover rt {
         
         final_size = QSize(final_width, int(final_height_val))
         self.setFixedSize(final_size)
+        self._last_moved_pos = None
 
     def move_to(self, x, y):
         cursor_point = QPoint(x, y)
@@ -1383,6 +1474,7 @@ ruby:hover rt {
             self.raise_()
 
         self.is_visible = True
+        self._last_moved_pos = None
 
     def reapply_settings(self):
         logger.debug("Popup: Re-applying settings and triggering font recalibration.")

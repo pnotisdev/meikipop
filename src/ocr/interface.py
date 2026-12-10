@@ -30,6 +30,25 @@ class Paragraph:
     words: List[Word]
     box: BoundingBox
     is_vertical: bool  # True if text is top-to-bottom - optional
+    furigana_hints: tuple = ()  # Tuple of (BoundingBox, str) pairs for adjacent furigana annotations
+
+
+@dataclass(frozen=True)
+class CaptureFrame:
+    """Captures an image together with the exact screen geometry it was grabbed from."""
+    image: Image.Image
+    scan_geometry: tuple
+    raw_screenshot: object
+    dirty_rect: Optional[tuple] = None
+
+
+@dataclass(frozen=True)
+class OcrResultBundle:
+    """Pairs OCR paragraphs with the exact capture geometry and screenshot they came from."""
+    paragraphs: List[Paragraph]
+    scan_geometry: tuple
+    raw_screenshot: object
+    bundle_id: int = 0
 
 
 class OcrProvider(abc.ABC):

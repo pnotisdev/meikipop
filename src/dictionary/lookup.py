@@ -11,8 +11,51 @@ from src.dictionary.customdict import Dictionary
 from src.dictionary.deconjugator import Deconjugator, Form
 
 KANJI_REGEX = re.compile(r'[\u4e00-\u9faf]')
+KATAKANA_CHAR_REGEX = re.compile(r'[\u30A0-\u30FF\u30FC]')
+KANJI_OR_HIRA_REGEX = re.compile(r'[\u3040-\u309F\u4E00-\u9FAF]')
+KANA_CHAR_REGEX = re.compile(r'[\u3040-\u30FF]')
+
+_OCR_PIPE_CHARS = {'|', '｜', '丨'}
+_KATA_FROM_KANJI = {
+    '力': 'カ',
+    '口': 'ロ',
+    '夕': 'タ',
+    '二': 'ニ',
+    '八': 'ハ',
+    '工': 'エ',
+}
+_KANJI_OR_HIRA_FROM_KATA = {
+    'ロ': '口',
+    'カ': '力',
+    'タ': '夕',
+    'ニ': '二',
+    'ハ': '八',
+    'エ': '工',
+    'ベ': 'べ',
+    'ペ': 'ぺ',
+    'ヘ': 'へ',
+}
+_SINGLE_HOMOGLYPH_SWAP = {
+    'ー': '一', '一': 'ー',
+    'ロ': '口', '口': 'ロ',
+    '力': 'カ', 'カ': '力',
+    '夕': 'タ', 'タ': '夕',
+    '二': 'ニ', 'ニ': '二',
+    '八': 'ハ', 'ハ': '八',
+    '工': 'エ', 'エ': '工',
+    'ト': '卜', '卜': 'ト',
+    'チ': '千', '千': 'チ',
+    '|': 'ー', '｜': 'ー', '丨': 'ー',
+}
+
 JAPANESE_SEPARATORS = {"、", "。", "「", "」", "｛", "｝", "（", "）", "【", "】", "『", "』", "〈", "〉", "《", "》", "：", "・", "／",
                        "…", "︙", "‥", "︰", "＋", "＝", "－", "÷", "？", "！", "．", "～", "―", "!", "?"}
+
+_COMMON_FOLLOW_TOKENS = {
+    'は', 'が', 'を', 'に', 'で', 'と', 'の', 'へ', 'も', 'か', 'な', 'ね', 'よ', 'ぞ', 'わ', 'さ',
+    'て', 'た', 'だ', 'し', 'ば', 'や', 'から', 'まで', 'けど', 'ので', 'のに', 'です', 'ます', 'ない',
+    'する', 'した',
+}
 
 
 @dataclass
@@ -72,10 +115,12 @@ class Lookup(threading.Thread):
             new_dictionary.import_yomichan_directory(config.extra_dictionaries_dir)
             
         # Swap
+        old_dictionary = self.dictionary
         self.dictionary = new_dictionary
         self.deconjugator = Deconjugator(self.dictionary.deconjugator_rules)
         with self._cache_lock:
             self.lookup_cache.clear()
+        old_dictionary.close()
         
         logger.info("Dictionaries reloaded successfully.")
 
@@ -91,19 +136,24 @@ class Lookup(threading.Thread):
                 # Extract lookup_string for comparison
                 current_lookup_string = hit_result["lookup_string"] if hit_result else None
                 last_lookup_string = self.last_hit_result["lookup_string"] if self.last_hit_result else None
+                current_furigana_hint = hit_result.get("furigana_hint") if hit_result else None
+                last_furigana_hint = self.last_hit_result.get("furigana_hint") if self.last_hit_result else None
 
-                # skip lookup if lookup_string didnt change
-                if current_lookup_string == last_lookup_string:
+                # skip lookup if both lookup_string and furigana_hint didnt change
+                if current_lookup_string == last_lookup_string and current_furigana_hint == last_furigana_hint:
                     continue
                 self.last_hit_result = hit_result
 
-                lookup_result = self.lookup(current_lookup_string) if current_lookup_string else None
+                lookup_result = (
+                    self.lookup(current_lookup_string, furigana_hint=current_furigana_hint)
+                    if current_lookup_string else None
+                )
                 self.popup_window.set_latest_data(lookup_result, hit_result)
             except:
                 logger.exception("An unexpected error occurred in the lookup loop. Continuing...")
         logger.debug("Lookup thread stopped.")
 
-    def lookup(self, lookup_string):
+    def lookup(self, lookup_string, furigana_hint: str = None):
         if not lookup_string:
             return []
         logger.info(f"Looking up: {lookup_string}")  # keep at info level so people know whats up
@@ -115,23 +165,74 @@ class Lookup(threading.Thread):
                 break
 
         truncated_lookup = cleaned_lookup_string[:config.max_lookup_length]
+        hint_key = furigana_hint.strip() if furigana_hint else ""
+        cache_key = (truncated_lookup, hint_key)
 
         with self._cache_lock:
-            if truncated_lookup in self.lookup_cache:
-                self.lookup_cache.move_to_end(truncated_lookup)
-                return self.lookup_cache[truncated_lookup]
-
-        all_found_entries: Dict[int, Tuple[dict, Form, int]] = {}
-        found_primary_match = False
+            if cache_key in self.lookup_cache:
+                self.lookup_cache.move_to_end(cache_key)
+                return self.lookup_cache[cache_key]
 
         logger.trace(f"--- STARTING LOOKUP FOR: '{truncated_lookup}' ---")
+        effective_lookup = truncated_lookup
+        all_found_entries = self._search_entries(truncated_lookup)
+        best_len = self._max_match_len(all_found_entries)
 
-        for i in range(len(truncated_lookup), 0, -1):
-            prefix = truncated_lookup[:i]
+        if truncated_lookup:
+            normalized = self._normalize_ocr_homoglyphs_contextual(truncated_lookup)
+            if normalized != truncated_lookup:
+                logger.trace(f"  [OCR Fallback Stage A] '{truncated_lookup}' -> '{normalized}'")
+                norm_entries = self._search_entries(normalized)
+                norm_len = self._max_match_len(norm_entries)
+                if norm_len > best_len:
+                    all_found_entries = norm_entries
+                    effective_lookup = normalized
+                    best_len = norm_len
+
+        if best_len <= 1 and len(truncated_lookup) >= 2:
+            for variant in self._generate_single_homoglyph_variants(truncated_lookup):
+                if variant.startswith('ー'):
+                    continue
+                logger.trace(f"  [OCR Fallback Stage B] trying '{variant}'")
+                variant_entries = self._search_entries(variant)
+                variant_len = self._max_match_len(variant_entries)
+                if variant_len >= 2 and variant_len > best_len:
+                    all_found_entries = variant_entries
+                    effective_lookup = variant
+                    break
+
+        results = self._format_and_sort_results(
+            list(all_found_entries.values()),
+            effective_lookup,
+            furigana_hint=hint_key,
+        )
+
+        with self._cache_lock:
+            self.lookup_cache[cache_key] = results[:MAX_DICT_ENTRIES]
+            if len(self.lookup_cache) > self.CACHE_SIZE:
+                self.lookup_cache.popitem(last=False)
+
+        return results[:MAX_DICT_ENTRIES]
+
+    @staticmethod
+    def _max_match_len(entries_map: Dict[int, Tuple[dict, Form, int, str]]) -> int:
+        return max((v[2] for v in entries_map.values()), default=0)
+
+    def _search_entries(self, text: str) -> Dict[int, Tuple[dict, Form, int, str]]:
+        all_found_entries: Dict[int, Tuple[dict, Form, int, str]] = {}
+        found_primary_match = False
+        is_all_kana_query = self._is_kana_only(text)
+        extra_kana_steps_remaining = 1
+
+        for i in range(len(text), 0, -1):
+            prefix = text[:i]
             if not prefix: continue
 
             logger.trace(f"  [Lookup] Checking prefix: '{prefix}'")
-            deconjugated_forms = self.deconjugator.deconjugate(prefix)
+            deconjugated_forms = set(self.deconjugator.deconjugate(prefix))
+            hira_prefix = self._kata_to_hira(prefix)
+            if hira_prefix != prefix:
+                deconjugated_forms.update(self.deconjugator.deconjugate(hira_prefix))
             deconjugated_forms.add(Form(text=prefix))
 
             if len(deconjugated_forms) > 1:
@@ -141,11 +242,25 @@ class Lookup(threading.Thread):
             current_prefix_results = []
 
             for form in deconjugated_forms:
-                entry_indices = []
-                if self._is_kana_only(form.text):
-                    entry_indices = self.dictionary.lookup_kana.get(form.text, [])
-                else:
-                    entry_indices = self.dictionary.lookup_kan.get(form.text, [])
+                matched_variant = ""
+                entry_indices = self._get_raw_indices(form.text)
+                if entry_indices:
+                    matched_variant = form.text
+                if not entry_indices:
+                    kata_text = self._hira_to_kata(form.text)
+                    if kata_text != form.text:
+                        entry_indices = self._get_raw_indices(kata_text)
+                        if entry_indices:
+                            matched_variant = kata_text
+                if not entry_indices:
+                    hira_text = self._kata_to_hira(form.text)
+                    if hira_text != form.text:
+                        entry_indices = self._get_raw_indices(hira_text)
+                        if entry_indices:
+                            matched_variant = hira_text
+
+                if not entry_indices:
+                    continue
 
                 # Batch-fetch all candidate entries for this form in one round-trip
                 # instead of one SQLite query per index across the filtering passes below.
@@ -192,29 +307,81 @@ class Lookup(threading.Thread):
                     entry_indices = filtered_indices
 
                 for index in set(entry_indices):
-                    current_prefix_results.append((entries_by_index[index], form, len(prefix)))
+                    current_prefix_results.append((entries_by_index[index], form, len(prefix), matched_variant))
 
             if current_prefix_results:
                 if not found_primary_match:
                     logger.trace(f"  [Lookup] Found primary match with prefix: '{prefix}'")
                     found_primary_match = True
 
-                for entry, form, match_len in current_prefix_results:
+                for entry, form, match_len, matched_variant in current_prefix_results:
                     if entry['id'] not in all_found_entries:
-                        all_found_entries[entry['id']] = (entry, form, match_len)
-                
-                # Found a match for the longest possible prefix. 
-                # Stop looking for shorter substrings to reduce noise (e.g. preventing "空" when "空気" is found).
-                break
+                        all_found_entries[entry['id']] = (entry, form, match_len, matched_variant)
 
-        results = self._format_and_sort_results(list(all_found_entries.values()), truncated_lookup)
+                # Stop on the longest non-obscure match (prevents clutter like "空" when "空気" matches),
+                # but continue to shorter fallbacks if every hit here is archaic/obscure/rare,
+                # or for all-kana inputs lacking a plausible following word/particle (1 extra step).
+                only_obscure = all(
+                    self._all_senses_have_tag(entry, {'obs', 'rare', 'obsc'})
+                    for entry, _, _, _ in current_prefix_results
+                )
+                if not only_obscure:
+                    if is_all_kana_query and extra_kana_steps_remaining > 0 and i < len(text) and not self._has_plausible_continuation(text[i:]):
+                        extra_kana_steps_remaining -= 1
+                        continue
+                    break
 
-        with self._cache_lock:
-            self.lookup_cache[truncated_lookup] = results[:MAX_DICT_ENTRIES]
-            if len(self.lookup_cache) > self.CACHE_SIZE:
-                self.lookup_cache.popitem(last=False)
+        return all_found_entries
 
-        return results[:MAX_DICT_ENTRIES]
+    def _has_plausible_continuation(self, remainder: str) -> bool:
+        """Checks whether `remainder` begins with a common particle/auxiliary or known dictionary stem."""
+        if not remainder:
+            return True
+        if remainder[:2] in _COMMON_FOLLOW_TOKENS or remainder[:1] in _COMMON_FOLLOW_TOKENS:
+            return True
+        for k in (3, 2):
+            if len(remainder) >= k and self._get_raw_indices(remainder[:k]):
+                return True
+        return False
+
+    def _normalize_ocr_homoglyphs_contextual(self, text: str) -> str:
+        """Normalize common Japanese OCR lookalike errors using neighboring character script context."""
+        chars = list(text)
+        n = len(chars)
+        out = list(chars)
+
+        for idx, ch in enumerate(chars):
+            prev_ch = chars[idx - 1] if idx > 0 else ""
+            next_ch = chars[idx + 1] if idx + 1 < n else ""
+
+            if ch in _OCR_PIPE_CHARS:
+                if idx > 0 and KANA_CHAR_REGEX.match(prev_ch):
+                    out[idx] = 'ー'
+                continue
+
+            if ch == '一':
+                if idx > 0 and KATAKANA_CHAR_REGEX.match(prev_ch):
+                    out[idx] = 'ー'
+                continue
+
+            adj_kata = bool(KATAKANA_CHAR_REGEX.match(prev_ch) or KATAKANA_CHAR_REGEX.match(next_ch))
+            adj_kanji_hira = bool(KANJI_OR_HIRA_REGEX.match(prev_ch) or KANJI_OR_HIRA_REGEX.match(next_ch))
+            surrounded_kata = bool(KATAKANA_CHAR_REGEX.match(prev_ch) and KATAKANA_CHAR_REGEX.match(next_ch))
+
+            if ch in _KATA_FROM_KANJI and adj_kata and not adj_kanji_hira:
+                out[idx] = _KATA_FROM_KANJI[ch]
+            elif ch in _KANJI_OR_HIRA_FROM_KATA and adj_kanji_hira and not surrounded_kata:
+                out[idx] = _KANJI_OR_HIRA_FROM_KATA[ch]
+
+        return "".join(out)
+
+    def _generate_single_homoglyph_variants(self, text: str, max_pos: int = 8):
+        """Yields single-character OCR homoglyph swaps within the leading `max_pos` characters."""
+        limit = min(len(text), max_pos)
+        for idx in range(limit):
+            replacement = _SINGLE_HOMOGLYPH_SWAP.get(text[idx])
+            if replacement:
+                yield text[:idx] + replacement + text[idx + 1:]
 
     def _is_kana_only(self, text: str) -> bool:
         return not KANJI_REGEX.search(text)
@@ -267,13 +434,13 @@ class Lookup(threading.Thread):
                 return False
         return True
 
-    def _format_and_sort_results(self, entries_with_forms: list, original_lookup: str) -> List[DictionaryEntry]:
+    def _format_and_sort_results(self, entries_with_forms: list, original_lookup: str, furigana_hint: str = "") -> List[DictionaryEntry]:
         merged_entries: Dict[Tuple[str, str], Dict] = {}
-        for entry_data, form, match_len in entries_with_forms:
+        for entry_data, form, match_len, matched_variant in entries_with_forms:
             matched_reading = ""
             primary_keb = ""
-            if self._is_kana_only(form.text):
-                matched_reading = form.text
+            if self._is_kana_only(matched_variant):
+                matched_reading = matched_variant
                 for k in entry_data['raw_k_ele']:
                     restrs = k.get('restr', [])
                     if not restrs or matched_reading in restrs:
@@ -282,12 +449,35 @@ class Lookup(threading.Thread):
                 if not primary_keb and entry_data['kebs']:
                     primary_keb = entry_data['kebs'][0]
             else:
-                primary_keb = form.text
-                for r in entry_data['raw_r_ele']:
-                    restrs = r.get('restr', [])
-                    if not restrs or primary_keb in restrs:
-                        matched_reading = r['reb']
-                        break
+                primary_keb = matched_variant
+                valid_readings = [
+                    r['reb']
+                    for r in entry_data['raw_r_ele']
+                    if not r.get('restr') or primary_keb in r.get('restr')
+                ]
+                if valid_readings:
+                    if furigana_hint:
+                        hint_hira = self._kata_to_hira(furigana_hint.strip())
+                        matched_reading = next(
+                            (rb for rb in valid_readings if self._kata_to_hira(rb) == hint_hira),
+                            "",
+                        )
+                        if not matched_reading and len(hint_hira) >= 2:
+                            matched_reading = next(
+                                (
+                                    rb for rb in valid_readings
+                                    if self._kata_to_hira(rb).startswith(hint_hira)
+                                    or hint_hira.startswith(self._kata_to_hira(rb))
+                                ),
+                                "",
+                            )
+                        if not matched_reading and len(hint_hira) == 1:
+                            matched_reading = next(
+                                (rb for rb in valid_readings if self._kata_to_hira(rb).startswith(hint_hira)),
+                                "",
+                            )
+                    if not matched_reading:
+                        matched_reading = valid_readings[0]
                 if not matched_reading and entry_data['rebs']:
                     matched_reading = entry_data['rebs'][0]
 
@@ -295,7 +485,7 @@ class Lookup(threading.Thread):
             reading_to_display = matched_reading if primary_keb else ""
 
             priority = self._calculate_priority(entry_data, form, match_len, original_lookup, written_form,
-                                                matched_reading)
+                                                matched_reading, furigana_hint=furigana_hint)
 
             merge_key = (written_form, reading_to_display)
             
@@ -343,7 +533,7 @@ class Lookup(threading.Thread):
             final_results.append(DictionaryEntry(**val))
         return final_results
 
-    def _calculate_priority(self, entry_data, form, match_len, original_lookup, written_form, reading) -> float:
+    def _calculate_priority(self, entry_data, form, match_len, original_lookup, written_form, reading, furigana_hint: str = "") -> float:
         is_original_lookup_kana = self._is_kana_only(original_lookup)
         priority = float(entry_data['id']) / -10000000.0
         priority += match_len
@@ -357,9 +547,21 @@ class Lookup(threading.Thread):
         if is_original_lookup_kana:
             if self._prefers_kana(misc_tags): priority += 10
             if self._prefers_kanji(misc_tags): priority -= 12
+            if match_len < len(original_lookup) and self._has_plausible_continuation(original_lookup[match_len:]):
+                priority += 4.0
         else:
             if self._prefers_kana(misc_tags): priority -= 10
             if self._prefers_kanji(misc_tags): priority += 12
+            if furigana_hint and reading:
+                hint_hira = self._kata_to_hira(furigana_hint.strip())
+                reading_hira = self._kata_to_hira(reading)
+                if hint_hira:
+                    if reading_hira == hint_hira:
+                        priority += 60.0
+                    elif len(hint_hira) >= 2 and (reading_hira.startswith(hint_hira) or hint_hira.startswith(reading_hira)):
+                        priority += 35.0
+                    elif len(hint_hira) == 1 and reading_hira.startswith(hint_hira):
+                        priority += 20.0
 
         if self._is_irregular(entry_data, reading, written_form):
             priority -= 50
@@ -378,3 +580,36 @@ class Lookup(threading.Thread):
         priority += bonus
         priority -= len(form.process)
         return priority
+
+    def _hira_to_kata(self, text: str) -> str:
+        """Converts Hiragana to Katakana."""
+        res = []
+        for char in text:
+            code = ord(char)
+            if 0x3041 <= code <= 0x3096:
+                res.append(chr(code + 0x60))
+            else:
+                res.append(char)
+        return "".join(res)
+
+    def _kata_to_hira(self, text: str) -> str:
+        """Converts Katakana to Hiragana."""
+        res = []
+        for char in text:
+            code = ord(char)
+            if 0x30A1 <= code <= 0x30F6:
+                res.append(chr(code - 0x60))
+            elif code == 0x30FD:  # ヽ -> ゝ
+                res.append(chr(0x309D))
+            elif code == 0x30FE:  # ヾ -> ゞ
+                res.append(chr(0x309E))
+            else:
+                res.append(char)
+        return "".join(res)
+
+    def _get_raw_indices(self, text: str) -> List[int]:
+        """Helper to get raw dictionary indices for a string without processing."""
+        if self._is_kana_only(text):
+            return self.dictionary.lookup_kana.get(text, [])
+        else:
+            return self.dictionary.lookup_kan.get(text, [])

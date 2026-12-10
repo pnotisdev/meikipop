@@ -11,6 +11,7 @@ from meikiocr import MeikiOCR
 from src.config.config import config
 # Import the "contract" classes from your application's interface
 from src.ocr.interface import BoundingBox, OcrProvider, Paragraph, Word
+from src.ocr.providers.ort_utils import resolve_ort_providers
 from src.ocr.providers.postprocessing import group_lines_into_paragraphs
 
 logger = logging.getLogger(__name__)
@@ -33,7 +34,8 @@ class MeikiOcrProvider(OcrProvider):
         logger.info(f"initializing {self.NAME} provider...")
         self.ocr_client = None
         try:
-            self.ocr_client = MeikiOCR()
+            chosen = resolve_ort_providers()[0]
+            self.ocr_client = MeikiOCR(provider=chosen)
             logger.info(f"{self.NAME} initialized successfully, running on: {self.ocr_client.active_provider}")
 
         except Exception as e:
@@ -48,10 +50,8 @@ class MeikiOcrProvider(OcrProvider):
             return None
 
         try:
-            # Convert PIL (RGB) image to the OpenCV (BGR) format expected by the library.
-            image_np_rgb = np.array(image.convert("RGB"))
-            image_np_bgr = image_np_rgb[:, :, ::-1]  # Convert RGB to BGR
-            img_height, img_width = image_np_bgr.shape[:2]
+            image_np_rgb = np.asarray(image if image.mode == "RGB" else image.convert("RGB"))
+            img_height, img_width = image_np_rgb.shape[:2]
 
             if img_width == 0 or img_height == 0:
                 logger.error("invalid image dimensions received.")
@@ -59,9 +59,10 @@ class MeikiOcrProvider(OcrProvider):
 
             # --- 1. Run the entire OCR pipeline with a single library call ---
             ocr_results = self.ocr_client.run_ocr(
-                image_np_bgr,
+                image_np_rgb,
                 det_threshold=config.meikiocr_det_threshold,
-                rec_threshold=config.meikiocr_rec_threshold
+                rec_threshold=config.meikiocr_rec_threshold,
+                punct_conf_factor=0.2
             )
 
             # --- 2. Transform the library's output to MeikiPop's format ---
@@ -117,7 +118,7 @@ class MeikiOcrProvider(OcrProvider):
                 full_text=full_text,
                 words=words_in_para,
                 box=line_box,
-                is_vertical=line_box.width * 1.5 < line_box.height
+                is_vertical=(max_x - min_x) * 1.5 < (max_y - min_y)
             )
             paragraphs.append(paragraph)
 

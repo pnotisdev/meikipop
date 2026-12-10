@@ -54,7 +54,7 @@ def main():
     input_loop = InputLoop(shared_state)
     popup_window = Popup(shared_state, input_loop)
 
-    screen_manager = ScreenManager(shared_state)  # trigger region selection
+    screen_manager = ScreenManager(shared_state, input_loop)  # trigger region selection
     lookup = Lookup(shared_state, popup_window)  # load dictionary
     popup_window.lookup = lookup
 
@@ -66,8 +66,8 @@ def main():
     if config.bridge_enabled:
         start_bridge(lookup)
 
-    ocr_processor = OcrProcessor(shared_state)
-    hit_scanner = HitScanner(shared_state, input_loop, screen_manager)
+    ocr_processor = OcrProcessor(shared_state, screen_manager)
+    hit_scanner = HitScanner(shared_state, input_loop, screen_manager, ocr_processor=ocr_processor)
     tray_icon = TrayIcon(screen_manager, ocr_processor, popup_window, input_loop, lookup)
 
     for t in [lookup, hit_scanner, ocr_processor, screen_manager, input_loop]:
@@ -85,7 +85,7 @@ def main():
 
     --------------------------------------------------
     """
-    print(ready_message)
+    print(ready_message, flush=True)
     exit_code = app.exec()
 
     audio_recorder.request_stop()

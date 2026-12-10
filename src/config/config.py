@@ -38,6 +38,11 @@ class Config:
                 'auto_scan_mode': 'false',
                 'auto_scan_mode_lookups_without_hotkey': 'true',
                 'auto_scan_interval_seconds': '0.0',
+                'auto_scan_on_mouse_move': 'false',
+                'cursor_crop_enabled': 'false',
+                'cursor_crop_width': '960',
+                'cursor_crop_height': '544',
+                'upscale_small_regions': 'false',
                 'magpie_compatibility': 'false',
                 'extra_dictionaries_dir': 'user_dictionaries',
                 'enabled_dictionaries': '',
@@ -46,8 +51,22 @@ class Config:
                 'max_popup_height': '400',
                 'meikiocr_det_threshold': '0.5',
                 'meikiocr_rec_threshold': '0.1',
+                'onnx_execution_provider': 'auto',
+                'frame_stability_ms': '0',
+                'ocr_enhance_contrast': 'false',
+                'incremental_tile_ocr': 'false',
+                'two_pass_enabled': 'false',
+                'two_pass_provider': '',
+                'two_pass_delay_ms': '250',
                 'enable_sentence_audio_capture': 'false',
                 'sentence_audio_duration_seconds': '8.0'
+            },
+            'VLM': {
+                'base_url': 'http://127.0.0.1:11434/v1',
+                'model': 'qwen2.5vl:7b',
+                'api_key': '',
+                'timeout_seconds': '15.0',
+                'use_mida_detection': 'true'
             },
             'Theme': {
                 'theme_name': 'Nazeka',
@@ -117,6 +136,11 @@ class Config:
         self.auto_scan_mode_lookups_without_hotkey = config.getboolean('Settings',
                                                                        'auto_scan_mode_lookups_without_hotkey')
         self.auto_scan_interval_seconds = config.getfloat('Settings', 'auto_scan_interval_seconds')
+        self.auto_scan_on_mouse_move = config.getboolean('Settings', 'auto_scan_on_mouse_move', fallback=False)
+        self.cursor_crop_enabled = config.getboolean('Settings', 'cursor_crop_enabled', fallback=False)
+        self.cursor_crop_width = config.getint('Settings', 'cursor_crop_width', fallback=960)
+        self.cursor_crop_height = config.getint('Settings', 'cursor_crop_height', fallback=544)
+        self.upscale_small_regions = config.getboolean('Settings', 'upscale_small_regions', fallback=False)
         self.magpie_compatibility = config.getboolean('Settings', 'magpie_compatibility')
         self.extra_dictionaries_dir = config.get('Settings', 'extra_dictionaries_dir', fallback='user_dictionaries')
         self.enable_jmdict = config.getboolean('Settings', 'enable_jmdict', fallback=True)
@@ -124,8 +148,21 @@ class Config:
         self.max_popup_height = config.getint('Settings', 'max_popup_height', fallback=400)
         self.meikiocr_det_threshold = config.getfloat('Settings', 'meikiocr_det_threshold', fallback=0.5)
         self.meikiocr_rec_threshold = config.getfloat('Settings', 'meikiocr_rec_threshold', fallback=0.1)
+        self.onnx_execution_provider = config.get('Settings', 'onnx_execution_provider', fallback='auto')
+        self.frame_stability_ms = config.getint('Settings', 'frame_stability_ms', fallback=0)
+        self.ocr_enhance_contrast = config.getboolean('Settings', 'ocr_enhance_contrast', fallback=False)
+        self.incremental_tile_ocr = config.getboolean('Settings', 'incremental_tile_ocr', fallback=False)
+        self.two_pass_enabled = config.getboolean('Settings', 'two_pass_enabled', fallback=False)
+        self.two_pass_provider = config.get('Settings', 'two_pass_provider', fallback='')
+        self.two_pass_delay_ms = config.getint('Settings', 'two_pass_delay_ms', fallback=250)
         self.enable_sentence_audio_capture = config.getboolean('Settings', 'enable_sentence_audio_capture', fallback=False)
         self.sentence_audio_duration_seconds = config.getfloat('Settings', 'sentence_audio_duration_seconds', fallback=8.0)
+
+        self.vlm_base_url = config.get('VLM', 'base_url', fallback='http://127.0.0.1:11434/v1')
+        self.vlm_model = config.get('VLM', 'model', fallback='qwen2.5vl:7b')
+        self.vlm_api_key = config.get('VLM', 'api_key', fallback='')
+        self.vlm_timeout_seconds = config.getfloat('VLM', 'timeout_seconds', fallback=15.0)
+        self.vlm_use_mida_detection = config.getboolean('VLM', 'use_mida_detection', fallback=True)
         
         enabled_dicts_str = config.get('Settings', 'enabled_dictionaries', fallback=None)
         if enabled_dicts_str is None:
@@ -196,6 +233,11 @@ class Config:
             'auto_scan_mode': str(self.auto_scan_mode).lower(),
             'auto_scan_mode_lookups_without_hotkey': str(self.auto_scan_mode_lookups_without_hotkey).lower(),
             'auto_scan_interval_seconds': str(self.auto_scan_interval_seconds),
+            'auto_scan_on_mouse_move': str(self.auto_scan_on_mouse_move).lower(),
+            'cursor_crop_enabled': str(self.cursor_crop_enabled).lower(),
+            'cursor_crop_width': str(self.cursor_crop_width),
+            'cursor_crop_height': str(self.cursor_crop_height),
+            'upscale_small_regions': str(self.upscale_small_regions).lower(),
             'extra_dictionaries_dir': self.extra_dictionaries_dir,
             'enabled_dictionaries': ','.join(self.enabled_dictionaries) if self.enabled_dictionaries else '',
             'enable_jmdict': str(self.enable_jmdict).lower(),
@@ -204,8 +246,22 @@ class Config:
             'magpie_compatibility': str(self.magpie_compatibility).lower(),
             'meikiocr_det_threshold': str(self.meikiocr_det_threshold),
             'meikiocr_rec_threshold': str(self.meikiocr_rec_threshold),
+            'onnx_execution_provider': self.onnx_execution_provider,
+            'frame_stability_ms': str(self.frame_stability_ms),
+            'ocr_enhance_contrast': str(self.ocr_enhance_contrast).lower(),
+            'incremental_tile_ocr': str(self.incremental_tile_ocr).lower(),
+            'two_pass_enabled': str(self.two_pass_enabled).lower(),
+            'two_pass_provider': self.two_pass_provider,
+            'two_pass_delay_ms': str(self.two_pass_delay_ms),
             'enable_sentence_audio_capture': str(self.enable_sentence_audio_capture).lower(),
             'sentence_audio_duration_seconds': str(self.sentence_audio_duration_seconds)
+        }
+        config['VLM'] = {
+            'base_url': self.vlm_base_url,
+            'model': self.vlm_model,
+            'api_key': self.vlm_api_key,
+            'timeout_seconds': str(self.vlm_timeout_seconds),
+            'use_mida_detection': str(self.vlm_use_mida_detection).lower(),
         }
         config['Theme'] = {
             'theme_name': self.theme_name,

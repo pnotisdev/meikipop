@@ -1,4 +1,5 @@
 # src/gui/input.py
+import ctypes
 import logging
 import sys
 import threading
@@ -15,8 +16,6 @@ if IS_LINUX:
 elif IS_MACOS:
     import Quartz
     from AppKit import NSEvent
-else:
-    import keyboard
 
 
 logger = logging.getLogger(__name__)
@@ -72,23 +71,61 @@ class LinuxX11KeyboardController:
         # For now, just return False to avoid crashes if called
         return False
 
+_WIN_VK_MAP = {
+    'shift': (0xA0, 0xA1, 0x10),
+    'ctrl': (0xA2, 0xA3, 0x11),
+    'control': (0xA2, 0xA3, 0x11),
+    'alt': (0xA4, 0xA5, 0x12),
+    'menu': (0xA4, 0xA5, 0x12),
+    'win': (0x5B, 0x5C),
+    'windows': (0x5B, 0x5C),
+    'space': (0x20,),
+    'tab': (0x09,),
+    'enter': (0x0D,),
+    'esc': (0x1B,),
+    'escape': (0x1B,),
+}
+for _ch in 'abcdefghijklmnopqrstuvwxyz':
+    _WIN_VK_MAP[_ch] = (ord(_ch.upper()),)
+for _ch in '0123456789':
+    _WIN_VK_MAP[_ch] = (ord(_ch),)
+for _fn in range(1, 13):
+    _WIN_VK_MAP[f'f{_fn}'] = (0x6F + _fn,)
+
+
 class WindowsKeyboardController:
     def __init__(self, hotkey_str):
         self.hotkey_str = hotkey_str.lower()
+        self._user32 = ctypes.windll.user32
+
+    def _is_combo_pressed(self, key_str: str) -> bool:
+        tokens = [t.strip().lower() for t in key_str.split('+') if t.strip()]
+        if not tokens:
+            return False
+
+        token_vks = []
+        for tok in tokens:
+            vks = _WIN_VK_MAP.get(tok)
+            if vks is None:
+                import keyboard
+                return keyboard.is_pressed(key_str)
+            token_vks.append(vks)
+
+        return all(
+            any(bool(self._user32.GetAsyncKeyState(vk) & 0x8000) for vk in vks)
+            for vks in token_vks
+        )
 
     def is_hotkey_pressed(self) -> bool:
         try:
-            return keyboard.is_pressed(self.hotkey_str)
-        except ImportError:
-            logger.critical("FATAL: The 'keyboard' library failed to import a backend. This often means it needs to be run with administrator/sudo privileges.")
-            sys.exit(1)
+            return self._is_combo_pressed(self.hotkey_str)
         except Exception:
             return False
 
     def is_key_pressed(self, key_str: str) -> bool:
         try:
-            return keyboard.is_pressed(key_str)
-        except:
+            return self._is_combo_pressed(key_str)
+        except Exception:
             return False
 
 class MacOSKeyboardController:
@@ -173,6 +210,10 @@ class InputLoop(threading.Thread):
                 if not self.started_auto_mode and config.auto_scan_mode:
                     self.shared_state.screenshot_trigger_event.set()
                 self.started_auto_mode = config.auto_scan_mode
+
+                # trigger screenshots + ocr in auto-on-mouse-move mode
+                if config.auto_scan_mode and config.auto_scan_on_mouse_move and current_mouse_pos != last_mouse_pos:
+                    self.shared_state.screenshot_trigger_event.set()
 
                 # trigger hit_scans + lookups
                 if current_mouse_pos != last_mouse_pos:
